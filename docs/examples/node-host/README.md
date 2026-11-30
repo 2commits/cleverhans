@@ -10,7 +10,7 @@ verification (§14.2), and the one non-negotiable: **execute idempotent on
 CLEVERHANS_SECRET=s3cret CLEVERHANS_SIGNING_KEY=k node host.js
 
 cleverhans host-check --base-url http://127.0.0.1:3000 --secret s3cret --signing-key k
-# → 7/7 PASS, host is §14-conformant
+# → 8 PASS, 2 SKIP (read_view: this registry has no views), host is §14-conformant
 ```
 
 CI runs exactly that against every commit (`host-example` job in

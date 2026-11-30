@@ -209,16 +209,23 @@ view is not shown for that turn, and nothing of the error reaches the model.
   view may show, in bytes of compact JSON. A view over the bound is not
   shown. It is never truncated, because a cut-off list reads as a complete
   one. Keep views small: the fields a person would use, not a table dump.
+  In `cleverhans serve` both bounds are `max_views_per_turn` and
+  `max_view_bytes` in the `[agent]` section of `cleverhans.toml`.
 - **Fresh every turn.** Views are read for each turn; a validation retry in
   the same turn sees the same data.
 - **No identities.** Leave record IDs out of view data (§4.2). The model
   resolves intent, the app resolves identity, and an ID the model never saw
   is an ID it cannot echo.
 - **Bindings.** View readers exist in the Rust library (in-process agent
-  over the WebSocket or gRPC binding) and in the Node and Python bindings
-  (`viewReaders`, `view_readers`). `cleverhans serve` refuses a registry
-  that declares views, because it has no reader webhook yet. Suggestion
-  points without views work in every binding.
+  over the WebSocket or gRPC binding), in the Node and Python bindings
+  (`viewReaders`, `view_readers`) and in the standalone service. Suggestion
+  points work in every binding.
+- **The standalone service.** `cleverhans serve` reads each view over the
+  host's `read_view` webhook (spec §14.10), after the host's `authorize`
+  endpoint allowed the view's ID (§14.4). Every view of the registry needs
+  a read route in `[views]`, or the service does not start. The service has
+  no mandate seam (§9.8): the host's `authorize` endpoint alone decides. See
+  [`hosting-webhooks.md`](hosting-webhooks.md#views-read_view).
 - **No mandate in Node and Python.** These bindings do not expose the
   mandate seam (§9.8). Their view reads and proposals run without a
   mandate: your authz seam alone decides. Use the Rust library when you

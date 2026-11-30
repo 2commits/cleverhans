@@ -42,7 +42,31 @@ fn embedded_copies_match_the_spec_originals() {
         checked += 1;
     }
     assert!(
-        checked >= 7,
-        "expected at least 7 host vectors, found {checked}"
+        checked >= 10,
+        "expected at least 10 host vectors, found {checked}"
     );
+}
+
+/// Every embedded host vector is in `HOST_VECTORS`, so `host-check` replays
+/// all of them.
+#[test]
+fn every_embedded_host_vector_is_replayed_by_host_check() {
+    let main =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+            .expect("read main.rs");
+    let embedded_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("embedded");
+    for entry in std::fs::read_dir(&embedded_dir).expect("read embedded") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if name == "co-buyer.json" || !name.ends_with(".json") {
+            continue;
+        }
+        assert!(
+            main.contains(&format!("include_str!(\"../embedded/{name}\")")),
+            "embedded/{name} is not in HOST_VECTORS (src/main.rs)"
+        );
+    }
 }

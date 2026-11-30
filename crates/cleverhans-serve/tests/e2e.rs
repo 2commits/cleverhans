@@ -1,8 +1,10 @@
 //! End-to-end over the real transport: the assembled service (scripted
 //! LLM), a MockHost upstream, and a genuine WebSocket client driving
-//! init → user_message → action_proposal → confirm_action → executed.
+//! init → user_message → action_proposal → confirm_action → executed, and
+//! a chat turn that reads views over §14.10.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -325,30 +327,183 @@ async fn refused_verification_refuses_the_upgrade_with_the_same_status() {
     }
 }
 
+/// The `notes-views` fixture: views served by the mock host's read_view.
+fn views_fixture() -> (Fixture, String) {
+    let raw: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!(
+            "{}/../../spec/vectors/fixtures/notes-views.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("read fixture"),
+    )
+    .expect("parse fixture");
+    let registry = raw["registry"].to_string();
+    (serde_json::from_value(raw).expect("fixture"), registry)
+}
+
+fn views_config_toml(upstream: &str) -> String {
+    format!(
+        r#"
+[upstream]
+base_url = "{upstream}"
+secret_env = "E2E_SECRET"
+
+[auth]
+verify = "POST /cleverhans/verify_session"
+
+[authz]
+endpoint = "POST /cleverhans/authorize"
+
+[llm]
+provider = "scripted"
+script = []
+
+[actions."*"]
+execute = "POST /cleverhans/execute"
+
+[actions."note.archive".slots]
+title = {{ const = "Archive note" }}
+
+[views."*"]
+read = "POST /cleverhans/read_view"
+"#
+    )
+}
+
 #[tokio::test]
-async fn a_registry_that_declares_views_is_refused_at_build() {
-    let host = MockHost::spawn(fixture(), AuthzScript::default(), HostScript::new(), SECRET).await;
+async fn a_chat_turn_shows_the_views_the_host_reads_and_not_the_one_it_rejects() {
+    use cleverhans_conformance::fixture::{LlmItem, ScriptedLlm};
+
+    let (fixture, registry) = views_fixture();
+    // The host refuses the first read (`note.open`) and serves the second
+    // (`note.recent`) from the fixture's view script.
+    let overrides: HostScript = [(
+        "read_view".to_owned(),
+        vec![
+            HostBehavior {
+                respond: Some(HostResponse {
+                    status: 200,
+                    body: json!({"outcome": "rejected", "reason": "under legal hold"}),
+                }),
+                timeout: false,
+            },
+            HostBehavior {
+                respond: None,
+                timeout: false,
+            },
+        ],
+    )]
+    .into();
+    let host = MockHost::spawn(fixture, AuthzScript::default(), overrides, SECRET).await;
     // SAFETY: test-only env mutation, name unique to this test binary.
     unsafe { std::env::set_var("E2E_SECRET", SECRET) };
-    let mut document: Value = serde_json::from_str(&registry_json()).expect("registry");
-    document["views"] = json!([{
-        "id": "transaction.summary",
-        "description": "The open transaction",
-        "authz_key": "transaction.read"
-    }]);
-    let schema = load_schema(&document.to_string()).expect("schema");
-    let config = Config::from_toml(&config_toml(&host.base_url())).expect("config");
+    let schema = load_schema(&registry).expect("schema");
+    let config = Config::from_toml(&views_config_toml(&host.base_url())).expect("config");
     let resolved = config.resolve(&schema).expect("resolve");
-    let llm = cleverhans::llm::build_llm(config.llm.resolve().expect("llm"));
+    let llm = Arc::new(ScriptedLlm::new(&[vec![LlmItem::Text(
+        "You wrote a budget draft.".to_owned(),
+    )]]));
+    let app = build_app(&resolved, &schema, Arc::clone(&llm) as _).expect("build app");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
 
-    let Err(error) = build_app(&resolved, &schema, llm) else {
-        panic!("a registry with views must be refused");
-    };
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/agent"))
+        .await
+        .expect("upgrade accepted");
+    ws.send(Message::Text(
+        json!({"type": "init", "spec_version": "0.1.0-draft",
+               "context": {"route": "/notes/n-1", "selected_record_id": "n-1",
+                           "view_type": "detail", "views": ["note.open", "note.recent"]}})
+        .to_string(),
+    ))
+    .await
+    .expect("send init");
+    ws.send(Message::Text(
+        json!({"type": "user_message", "text": "what did I write lately?", "client_msg_id": "c-1"})
+            .to_string(),
+    ))
+    .await
+    .expect("send message");
 
-    let message = error.to_string();
+    // The turn still answers.
+    let answer = next_event(&mut ws).await;
+    assert_eq!(answer["type"], "chat_message", "got {answer}");
+    assert_eq!(answer["text"], "You wrote a budget draft.");
+
+    // The model was shown the data the host read, and nothing of the view
+    // the host rejected: not its data, not the host's reason.
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 1);
+    let shown: String = requests[0]
+        .messages
+        .iter()
+        .map(|turn| turn.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        message.contains("transaction.summary")
-            && message.contains("not available in the standalone service"),
-        "got {message}"
+        shown.contains("Budget draft"),
+        "view data not shown: {shown}"
     );
+    assert!(
+        !shown.contains("Plan the sprint"),
+        "rejected view shown: {shown}"
+    );
+    assert!(
+        !shown.contains("legal hold"),
+        "refusal reason shown: {shown}"
+    );
+
+    // Each view was authorized with its ID before its read.
+    let deliveries = host.deliveries.lock().expect("deliveries");
+    let calls: Vec<(String, String)> = deliveries
+        .iter()
+        .map(|delivery| {
+            let id = delivery.body["view_id"]
+                .as_str()
+                .or_else(|| delivery.body["action_id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            (delivery.endpoint.clone(), id)
+        })
+        .collect();
+    let call = |endpoint: &str, id: &str| (endpoint.to_owned(), id.to_owned());
+    assert_eq!(
+        calls,
+        vec![
+            call("verify_session", ""),
+            call("authorize", "note.open"),
+            call("read_view", "note.open"),
+            call("authorize", "note.recent"),
+            call("read_view", "note.recent"),
+        ]
+    );
+    let read = deliveries
+        .iter()
+        .find(|delivery| delivery.endpoint == "read_view")
+        .expect("a read_view delivery");
+    assert_eq!(read.body["params"], json!({"noteId": "n-1"}));
+    assert_eq!(read.body["principal"], default_principal());
+    assert_eq!(read.headers["authorization"], format!("Bearer {SECRET}"));
+}
+
+#[tokio::test]
+async fn a_registry_view_without_a_read_route_is_refused_at_startup() {
+    let (_, registry) = views_fixture();
+    // SAFETY: test-only env mutation, name unique to this test binary.
+    unsafe { std::env::set_var("E2E_SECRET", SECRET) };
+    let schema = load_schema(&registry).expect("schema");
+    let toml = views_config_toml("http://127.0.0.1:9")
+        .replace("[views.\"*\"]\nread = \"POST /cleverhans/read_view\"\n", "");
+
+    let err = Config::from_toml(&toml)
+        .expect("config")
+        .resolve(&schema)
+        .expect_err("views without read routes");
+
+    assert!(err.to_string().contains("note.broken"), "got {err}");
 }

@@ -9,7 +9,7 @@
 #   # connects unchanged)
 #   CLEVERHANS_UPSTREAM_SECRET=dev-secret ANTHROPIC_API_KEY=... \
 #     cargo run -p cleverhans-serve --bin cleverhans -- serve \
-#       --registry crates/cleverhans-demo/registry.serve.json \
+#       --registry crates/cleverhans-demo/registry.json \
 #       --config crates/cleverhans-demo/serve.cleverhans.toml \
 #       --bind 127.0.0.1:8787
 #
@@ -18,13 +18,8 @@
 #   pnpm --filter @cleverhans/playground dev
 #
 # Renames/publishes/deletes then execute in the host's store over the
-# webhooks and fold back into the playground page. Restart the host to
-# reseed.
-#
-# `registry.serve.json` is `registry.json` without its views and without
-# the suggestion points that read them: the §14 webhook contract has no
-# view reader yet, so `cleverhans serve` refuses a registry with views.
-# A test in `tests/registry_schema.rs` keeps the two files in step.
+# webhooks and fold back into the playground page; the two views read the
+# store over the §14.10 read_view endpoint. Restart the host to reseed.
 
 [server]
 bind = "127.0.0.1:8787"
@@ -54,6 +49,8 @@ provider = "anthropic"          # or: provider = "ollama", model = "qwen3"
 
 [agent]
 app_instructions = "You are the assistant inside a document-management app. Keep answers short."
+# max_views_per_turn = 8          # §4.4 bounds; the defaults
+# max_view_bytes = 16384
 
 [actions."*"]
 execute = "POST /cleverhans/execute"
@@ -77,3 +74,9 @@ detail = { preview = "summary" }
 
 [actions."documents.deleteByStatus".slots]
 title = { const = "Bulk delete documents" }
+
+# Views (§14.10): every view of the registry needs a read route; `{view}`
+# in the wildcard is substituted with the view ID. The service asks the
+# authorize endpoint with the view's ID before each read (§14.4).
+[views."*"]
+read = "POST /cleverhans/read_view"

@@ -267,6 +267,114 @@ async fn build_slots_delivers_preview_and_maps_failures_closed() {
 }
 
 #[tokio::test]
+async fn read_view_delivers_the_contract_shape_and_maps_every_failure_closed() {
+    use cleverhans_core::seams::ViewReader;
+    let (addr, deliveries) = serve_stub(
+        vec![
+            (
+                200,
+                json!({"outcome": "data", "data": {"title": "Weekly review"}}),
+            ),
+            (
+                200,
+                json!({"outcome": "rejected", "reason": "archived for this user"}),
+            ),
+            (500, json!({"error": "store down"})),
+            (404, json!({"error": "no such view"})),
+            // Data without the outcome tag is malformed, not data.
+            (200, json!({"data": {"title": "Leaked title"}})),
+        ],
+        None,
+    )
+    .await;
+    let reader =
+        cleverhans_webhook::WebhookViewReader::new(client(addr, None), "note.open", route());
+
+    let data = reader.read(&params(), &wrapped()).await.expect("data");
+    assert_eq!(data, json!({"title": "Weekly review"}));
+    {
+        let log = deliveries.lock().expect("lock");
+        let (_, headers, body) = &log[0];
+        assert_eq!(headers["authorization"], "Bearer test-secret");
+        assert_eq!(headers["x-cleverhans-webhook-version"], "1");
+        assert_eq!(
+            *body,
+            json!({
+                "webhook_version": 1,
+                "kind": "read_view",
+                "session_id": "s_test",
+                "view_id": "note.open",
+                "params": {"recordId": "r-1"},
+                // Wire carries the host principal verbatim — no session
+                // envelope, and no action_id.
+                "principal": {"user_id": "alex", "roles": ["editor"]},
+            })
+        );
+    }
+
+    // A refusal fails the read, and its reason stays in the logs.
+    let rejected = reader
+        .read(&params(), &wrapped())
+        .await
+        .expect_err("rejected");
+    assert!(
+        !rejected.to_string().contains("archived for this user"),
+        "the host's reason must not leave the reader: {rejected}"
+    );
+    for label in ["500", "404", "malformed"] {
+        let failed = reader.read(&params(), &wrapped()).await.expect_err(label);
+        assert!(
+            failed.to_string().starts_with("internal:"),
+            "{label}: got {failed}"
+        );
+        assert!(
+            !failed.to_string().contains("Leaked title"),
+            "{label}: {failed}"
+        );
+    }
+    assert_eq!(
+        deliveries.lock().expect("lock").len(),
+        5,
+        "a failed read is never retried"
+    );
+}
+
+#[tokio::test]
+async fn read_view_timeout_fails_the_read_without_retry() {
+    use cleverhans_core::seams::ViewReader;
+    let (addr, deliveries) = serve_stub(
+        vec![(200, json!({"outcome": "data", "data": {}}))],
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    let client = Arc::new(
+        HostClient::new(HostClientConfig {
+            base_url: format!("http://{addr}"),
+            secret: Some("test-secret".to_owned()),
+            signing_key: None,
+            timeouts: Timeouts {
+                read_view: Duration::from_millis(80),
+                ..Timeouts::default()
+            },
+            retry: RetryPolicy::default(),
+            danger_allow_remote_http: false,
+            danger_allow_missing_secret: false,
+        })
+        .expect("client config"),
+    );
+    let reader = cleverhans_webhook::WebhookViewReader::new(client, "note.open", route());
+
+    let failed = reader
+        .read(&params(), &wrapped())
+        .await
+        .expect_err("timeout");
+
+    assert!(failed.to_string().starts_with("internal:"), "got {failed}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(deliveries.lock().expect("lock").len(), 1, "never retried");
+}
+
+#[tokio::test]
 async fn dry_run_maps_preview_rejected_and_failure() {
     let (addr, _) = serve_stub(
         vec![

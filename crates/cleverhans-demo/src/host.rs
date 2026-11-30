@@ -1,9 +1,10 @@
 //! `cleverhans-demo host` — the demo document store behind the spec §14
 //! host webhook contract, so `cleverhans serve` (and the playground) can be
 //! tested against a *real, stateful* backend: renames mutate the store,
-//! bulk deletes shrink it, dry-runs preview live state. The webhook twin of
-//! the in-process `serve` subcommand, sharing the same [`Store`] and
-//! handler code via the registry's public seam registrations.
+//! bulk deletes shrink it, dry-runs preview live state, and the two views
+//! read it (§14.10). The webhook twin of the in-process `serve` subcommand,
+//! sharing the same [`Store`], handler and view-reader code via the
+//! registry's public seam registrations.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -28,19 +29,33 @@ struct HostState {
 
 /// Runs the webhook host until ctrl-c.
 pub async fn host(bind: &str, secret: String) -> anyhow::Result<()> {
-    let store = Store::seeded();
+    let app = router(Store::seeded(), secret);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!(
+        bind,
+        "demo webhook host up — point `cleverhans serve` at this origin \
+         (endpoints under /cleverhans/); restart to reseed the store"
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// The host's routes over `store`, requiring `secret` as the bearer
+/// credential: the §14 endpoints under `/cleverhans/` and `GET /documents`.
+pub fn router(store: Store, secret: String) -> Router {
     let docs_store = store.clone();
     let state = Arc::new(HostState {
         registry: build_registry(&store),
         secret,
         executed: Mutex::new(BTreeMap::new()),
     });
-    let app = Router::new()
+    Router::new()
         .route("/cleverhans/verify_session", post(verify_session))
         .route("/cleverhans/authorize", post(authorize))
         .route("/cleverhans/dry_run", post(dry_run))
         .route("/cleverhans/execute", post(execute))
         .route("/cleverhans/build_slots", post(build_slots))
+        .route("/cleverhans/read_view", post(read_view))
         // Live document list for frontends (playground fetches this instead
         // of its client-side seed). CORS-open: demo data, read-only.
         .route(
@@ -55,15 +70,7 @@ pub async fn host(bind: &str, secret: String) -> anyhow::Result<()> {
                 }
             }),
         )
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(
-        bind,
-        "demo webhook host up — point `cleverhans serve` at this origin \
-         (endpoints under /cleverhans/); restart to reseed the store"
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
+        .with_state(state)
 }
 
 /// §14.2 header discipline.
@@ -97,11 +104,20 @@ fn check_headers(state: &HostState, headers: &HeaderMap) -> Result<(), Box<Respo
 }
 
 fn parts(body: &Value) -> Result<(&str, JsonMap, DemoUser), Box<Response>> {
-    let action_id = body["action_id"].as_str().ok_or_else(|| {
+    parts_named(body, "action_id")
+}
+
+/// The ID under `id_field` (`action_id`, or `view_id` for §14.10), the
+/// params, and the demo user the principal names.
+fn parts_named<'a>(
+    body: &'a Value,
+    id_field: &str,
+) -> Result<(&'a str, JsonMap, DemoUser), Box<Response>> {
+    let id = body[id_field].as_str().ok_or_else(|| {
         Box::new(
             (
                 StatusCode::BAD_REQUEST,
-                axum::Json(json!({"error": "missing action_id"})),
+                axum::Json(json!({"error": format!("missing {id_field}")})),
             )
                 .into_response(),
         )
@@ -115,7 +131,7 @@ fn parts(body: &Value) -> Result<(&str, JsonMap, DemoUser), Box<Response>> {
             .unwrap_or("demo")
             .to_owned(),
     };
-    Ok((action_id, params, user))
+    Ok((id, params, user))
 }
 
 async fn verify_session(
@@ -170,6 +186,37 @@ async fn build_slots(
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let slots = builder.build(&params, preview.as_ref());
     axum::Json(json!({ "slots": slots })).into_response()
+}
+
+/// §14.10: runs the registry's own view reader — the same read path the
+/// in-process demo uses. The service has already asked `authorize` with the
+/// view's ID; a refusal is `rejected`, an unknown view `404`.
+async fn read_view(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(refusal) = check_headers(&state, &headers) {
+        return *refusal;
+    }
+    let (view_id, params, user) = match parts_named(&body, "view_id") {
+        Ok(parts) => parts,
+        Err(refusal) => return *refusal,
+    };
+    let Some(view) = state.registry.view(view_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("unknown view `{view_id}`")})),
+        )
+            .into_response();
+    };
+    match view.reader.read(&params, &user).await {
+        Ok(data) => axum::Json(json!({"outcome": "data", "data": data})).into_response(),
+        Err(HandlerError::Rejected(reason)) => {
+            axum::Json(json!({"outcome": "rejected", "reason": reason})).into_response()
+        }
+        Err(HandlerError::Internal(message)) => internal(&message),
+    }
 }
 
 async fn dry_run(

@@ -1,0 +1,35 @@
+{
+  "name": "read_view_authorize_denied_not_read",
+  "description": "§14.4 + §14.10: when the authorize endpoint denies a view, the service sends no read_view for it and shows the model nothing of it; the turn goes on and still answers.",
+  "spec": ["14.4", "14.10", "4.4", "12.16"],
+  "layer": "webhook-service",
+  "fixture": "notes-views",
+  "service_config": { "secret": "vector-secret" },
+  "llm": [
+    [ { "text": "I cannot see that note." } ]
+  ],
+  "host": {
+    "authorize": [
+      { "respond": { "status": 200, "body": { "decision": "deny", "reason": "not shared with this user" } } }
+    ]
+  },
+  "steps": [
+    { "connect": {} },
+    { "expect_connect": { "status": 101 } },
+    { "send": { "type": "init", "spec_version": "0.1.0-draft",
+                "context": { "route": "/notes/n-1", "selected_record_id": "n-1",
+                             "view_type": "detail", "views": ["note.open"] } } },
+    { "expect": [] },
+    { "send": { "type": "user_message", "text": "what is this note about?", "client_msg_id": "c-1" } },
+    { "expect": [
+      { "type": "chat_message", "done": true, "text": "I cannot see that note." }
+    ] }
+  ],
+  "expect_deliveries": [
+    { "endpoint": "verify_session" },
+    { "endpoint": "authorize", "body": { "action_id": "note.open" } }
+  ],
+  "expect_llm": [
+    { "not_shown": ["Plan the sprint", "not shared with this user"] }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "name": "read_view_request_shape",
+  "description": "§14.10 + §14.4: for a view the context names, the service first sends authorize with the view's ID in action_id and its context-filled params, then — after allow — one read_view: the contract shape, view_id and no action_id, the principal echoed verbatim, service secret and contract version in the headers. The data reaches the model apart from the system instructions.",
+  "spec": ["14.10", "14.4", "4.4", "12.13"],
+  "layer": "webhook-service",
+  "fixture": "notes-views",
+  "service_config": { "secret": "vector-secret" },
+  "llm": [
+    [ { "text": "It plans the sprint demo." } ]
+  ],
+  "host": {},
+  "steps": [
+    { "connect": {} },
+    { "expect_connect": { "status": 101 } },
+    { "send": { "type": "init", "spec_version": "0.1.0-draft",
+                "context": { "route": "/notes/n-1", "selected_record_id": "n-1",
+                             "view_type": "detail", "views": ["note.open"] } } },
+    { "expect": [] },
+    { "send": { "type": "user_message", "text": "what is this note about?", "client_msg_id": "c-1" } },
+    { "expect": [
+      { "type": "chat_message", "done": true, "text": "It plans the sprint demo." }
+    ] }
+  ],
+  "expect_deliveries": [
+    { "endpoint": "verify_session",
+      "body": { "session_id": { "$bind": "SID" } } },
+    { "endpoint": "authorize",
+      "body": { "kind": "authorize", "session_id": { "$ref": "SID" },
+                "action_id": "note.open",
+                "params": { "$exact": { "noteId": "n-1" } },
+                "principal": { "$exact": { "user_id": "vector-user" } } } },
+    { "endpoint": "read_view",
+      "headers": { "authorization": "Bearer vector-secret",
+                   "x-cleverhans-webhook-version": "1",
+                   "content-type": "application/json" },
+      "body": { "$keys": ["webhook_version", "kind", "session_id", "view_id", "params", "principal"],
+                "webhook_version": 1,
+                "kind": "read_view",
+                "session_id": { "$ref": "SID" },
+                "view_id": "note.open",
+                "params": { "$exact": { "noteId": "n-1" } },
+                "principal": { "$exact": { "user_id": "vector-user" } } } }
+  ],
+  "expect_llm": [
+    { "shown": ["Plan the sprint demo"] }
+  ]
+}

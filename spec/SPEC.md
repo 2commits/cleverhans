@@ -12,7 +12,7 @@ utterance: the new client message `RequestSuggestion` (§6.2) is answered with p
 or one typed value and closed by the new server message `SuggestionResult` (§6.3). New
 optional fields: `Context.views` (§6.2) and `ActionProposal.request_id` (§6.4). Security
 invariants 15–18 (§12). All additive; the wire version remains `0.1`. The host webhook
-contract (§14) does not carry view reads yet.*
+contract gains the optional `read_view` endpoint (§14.10); its version remains 1.*
 
 *Changes in 0.1.6: clarifications found while describing the WebSocket + JSON binding
 in `spec/asyncapi.yaml`, and one new error code. An `Error` with `recoverable: false`
@@ -708,8 +708,9 @@ The agent MAY run as a **separate process** — a service the app deploys next t
 backend (the reference binary is `cleverhans serve`). Everything the framework owns
 stays inside the service: the envelope and state machine, the validation pipeline, the
 agent loop, context-param filling, and slot building. Everything the app owns — handlers
-(§9.2), dry-run (§9.2), authorization (§9.3), and transport authentication — is reached
-over HTTP webhooks defined by the host webhook contract (§14).
+(§9.2), dry-run (§9.2), authorization (§9.3), view readers (§9.9), and transport
+authentication — is reached over HTTP webhooks defined by the host webhook contract
+(§14).
 
 Auth chain:
 
@@ -860,7 +861,7 @@ conformance vectors live in `spec/vectors/webhook/` and machine-readable body sc
 
 ### 14.1 Model
 
-Four HTTP POST endpoints, host-implemented, service-called. The host never calls the
+HTTP POST endpoints, host-implemented, service-called. The host never calls the
 service. All bodies are JSON (`application/json`). Endpoint paths are deployment
 configuration.
 
@@ -871,12 +872,17 @@ configuration.
 | `dry_run` | iff any registered action has `mutates: true` | §9.2 dry-run |
 | `execute` | yes | §9.2 handler |
 | `build_slots` | optional, per action (§14.9) | §9.7 slot builder |
+| `read_view` | iff the registry declares views (§14.10) | §9.9 view reader |
 
 Context-param resolution does **not** cross the wire: context params are filled by the
 service from the registry's `context_params` mapping (§4.1). Slots come from declarative
 slot configuration in the service (§9.7 semantics, app-authored) — or, per action, from
 the optional `build_slots` endpoint (§14.9) when a deployment wants host-computed slot
 content.
+
+The agent mandate (§9.8) does not cross the wire either: it is an optional seam, and
+contract version 1 has no endpoint for it. A host that needs a mandate applies it in its
+`authorize` endpoint, which is asked before every proposal and every view read.
 
 ### 14.2 Headers
 
@@ -944,6 +950,11 @@ Request:
   "principal": <verbatim echo> }
 ```
 
+Before a view is read (§4.4), the same request is sent with the view's ID in
+`action_id` and the view's context-filled params in `params`. A host that registers
+views MUST decide these requests as it decides those for actions; a deny means the view
+is not shown.
+
 `params` are the fully validated, context-filled params — exactly what §9.3 receives
 in-process. Called at propose time and again at confirm time (§12.9); the request does
 not distinguish the phases in v1 (a `phase` field is reserved additive).
@@ -1004,8 +1015,9 @@ never happened), never execute twice.
 ### 14.7 Timeouts
 
 Defaults, deployment-configurable: `verify_session` 5 s, `authorize` 5 s, `dry_run`
-10 s, `execute` 30 s, `build_slots` 10 s. Every timeout maps per the tables above;
-nothing times out into an open-failed state, and only `execute` is ever retried.
+10 s, `execute` 30 s, `build_slots` 10 s, `read_view` 10 s. Every timeout maps per the
+tables above; nothing times out into an open-failed state, and only `execute` is ever
+retried.
 
 ### 14.8 Transport security
 
@@ -1047,6 +1059,44 @@ like any other slot source — the closed rendered-UI vocabulary (§12.10) is un
 
 Fail closed, always; never retried. A wrong card is a trust bug even when execution is
 safe — silence beats guessing, exactly as §5's decline-over-guess rule.
+
+### 14.10 `read_view` (views)
+
+The wire form of the §9.9 view reader. A host implements it when its registry declares
+views (§4.4); a service MUST refuse to start with a registry that declares a view for
+which no `read_view` endpoint is configured.
+
+Called once for each view a turn reads (§4.4), after the `authorize` call for that view
+(§14.4) allowed it.
+
+Request:
+
+```
+{ "webhook_version": 1,
+  "kind": "read_view",
+  "session_id": "s_9f2…",
+  "view_id": "entry.detail",
+  "params": { "entryId": "te_77" },
+  "principal": <verbatim echo> }
+```
+
+`params` are the view's context-filled params. The request names the view in `view_id`;
+it carries no `action_id`.
+
+Response: `200 {"outcome": "data", "data": <any JSON>}` or
+`200 {"outcome": "rejected", "reason": "…"}`. As for `dry_run` (§14.5), a refusal is a
+successful delivery. The host MUST compute `data` side-effect-free and under the
+principal's own data-access rules (§9.9, §12.16).
+
+| Host behavior | Effect on the turn |
+|---|---|
+| `{"outcome": "data"}` | The data is shown to the model, if it is within the service's size bound (§4.4) |
+| `{"outcome": "rejected"}` | The view is not shown; the turn goes on without it |
+| Non-200, timeout, network error, malformed body | The view is not shown; the turn goes on without it |
+| 400/401/403/404 (service misconfiguration) | The view is not shown; service logs at error level |
+
+Fail closed, always; never retried. The `reason` of a refusal is for the service's logs:
+it is not shown to the model. A host SHOULD answer `404` for a view ID it does not know.
 
 ## Appendix A — worked example
 

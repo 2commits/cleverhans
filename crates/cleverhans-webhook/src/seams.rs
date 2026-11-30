@@ -1,5 +1,5 @@
 //! The §9 seams as webhook forwarders: drop-in `ActionHandler` /
-//! `DryRunHandler` / `AuthzResolver` implementations over
+//! `DryRunHandler` / `AuthzResolver` / `ViewReader` implementations over
 //! `P = serde_json::Value` that deliver to a host's §14 endpoints and map
 //! every outcome per the normative tables.
 //!
@@ -20,13 +20,14 @@ use cleverhans_core::async_trait;
 use cleverhans_core::envelope::DryRunPreview;
 use cleverhans_core::error::HandlerError;
 use cleverhans_core::seams::{
-    ActionHandler, AsyncSlotBuilder, AuthzDecision, AuthzResolver, DryRunHandler,
+    ActionHandler, AsyncSlotBuilder, AuthzDecision, AuthzResolver, DryRunHandler, ViewReader,
 };
 
-use crate::client::{ExecuteDelivery, HostClient, Route};
+use crate::client::{DeliveryError, ExecuteDelivery, HostClient, Route};
 use crate::wire::{
     AuthorizeResponse, BuildSlotsRequest, Decision, DryRunResponse, ExecuteRequest,
-    ExecuteResponse, SeamKind, SeamRequest, VerifySessionRequest, WEBHOOK_VERSION,
+    ExecuteResponse, ReadViewRequest, ReadViewResponse, SeamKind, SeamRequest,
+    VerifySessionRequest, WEBHOOK_VERSION,
 };
 
 use std::sync::Arc;
@@ -206,8 +207,92 @@ impl AsyncSlotBuilder<Value> for WebhookSlots {
     }
 }
 
+/// [`ViewReader`] delivering to a host's read_view endpoint (§14.10). Every
+/// failure — a refusal, a non-200 status, a timeout, a malformed body — is
+/// a reader failure, so the view is not shown and the turn goes on without
+/// it; never retried. The host's refusal reason goes to the service's logs
+/// only: the returned error never carries host-authored text.
+///
+/// Authorization is not this reader's job: the agent calls the authz seam
+/// with the view's ID before every read (spec §4.4), so with
+/// [`WebhookAuthz`] the host's authorize endpoint decides first (§14.4).
+pub struct WebhookViewReader {
+    client: Arc<HostClient>,
+    view_id: String,
+    route: Route,
+}
+
+impl WebhookViewReader {
+    /// Binds one view's reads to a route.
+    #[must_use]
+    pub fn new(client: Arc<HostClient>, view_id: impl Into<String>, route: Route) -> Self {
+        Self {
+            client,
+            view_id: view_id.into(),
+            route,
+        }
+    }
+}
+
+/// The §14.10 statuses that mean the service is misconfigured (wrong
+/// route, secret or contract version), not that the host failed one read.
+fn is_misconfiguration(err: &DeliveryError) -> bool {
+    matches!(
+        err,
+        DeliveryError::Status { status, .. }
+            if matches!(status.as_u16(), 400 | 401 | 403 | 404)
+    )
+}
+
+#[async_trait]
+impl ViewReader<Value> for WebhookViewReader {
+    async fn read(&self, params: &JsonMap, principal: &Value) -> Result<Value, HandlerError> {
+        let (session_id, principal) = split_principal(principal)?;
+        let request = ReadViewRequest {
+            webhook_version: WEBHOOK_VERSION,
+            kind: SeamKind::ReadView,
+            session_id: session_id.to_owned(),
+            view_id: self.view_id.clone(),
+            params: params.clone(),
+            principal: principal.clone(),
+        };
+        let view_id = self.view_id.as_str();
+        match self.client.read_view(&self.route, &request).await {
+            Ok(ReadViewResponse::Data { data }) => Ok(data),
+            Ok(ReadViewResponse::Rejected { reason }) => {
+                // §14.10: the reason is for the service's logs, never the
+                // model; the error carries none of it.
+                tracing::info!(
+                    view_id,
+                    reason = reason.as_deref().unwrap_or(""),
+                    "host rejected the view read; the view is not shown"
+                );
+                Err(HandlerError::Rejected(
+                    "view read rejected by host".to_owned(),
+                ))
+            }
+            Err(err) if is_misconfiguration(&err) => {
+                tracing::error!(
+                    view_id,
+                    "read_view answered as misconfigured, the view is not shown: {err}"
+                );
+                Err(HandlerError::Internal("view read failed".to_owned()))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    view_id,
+                    "read_view delivery failed, the view is not shown: {err}"
+                );
+                Err(HandlerError::Internal("view read failed".to_owned()))
+            }
+        }
+    }
+}
+
 /// [`AuthzResolver`] delivering to a host's authorize endpoint (§14.4).
-/// Every delivery failure maps to deny — fail closed, always.
+/// Every delivery failure maps to deny — fail closed, always. The agent
+/// also asks it before every view read, with the view's ID as `action_id`
+/// (§4.4, §14.4).
 pub struct WebhookAuthz {
     client: Arc<HostClient>,
     route: Route,

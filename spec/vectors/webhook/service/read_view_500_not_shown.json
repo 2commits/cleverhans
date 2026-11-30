@@ -1,0 +1,40 @@
+{
+  "name": "read_view_500_not_shown",
+  "description": "§14.10 fail-closed: a 5xx from read_view means that view is not shown — nothing of the error body reaches the model — and it is never retried; the turn goes on with the other views and still answers.",
+  "spec": ["14.10", "14.7", "4.4"],
+  "layer": "webhook-service",
+  "fixture": "notes-views",
+  "service_config": { "secret": "vector-secret" },
+  "llm": [
+    [ { "text": "Your last notes are a budget draft and a team offsite." } ]
+  ],
+  "host": {
+    "read_view": [
+      { "respond": { "status": 500, "body": { "error": "note store down" } } },
+      {}
+    ]
+  },
+  "steps": [
+    { "connect": {} },
+    { "expect_connect": { "status": 101 } },
+    { "send": { "type": "init", "spec_version": "0.1.0-draft",
+                "context": { "route": "/notes/n-1", "selected_record_id": "n-1",
+                             "view_type": "detail", "views": ["note.open", "note.recent"] } } },
+    { "expect": [] },
+    { "send": { "type": "user_message", "text": "what did I write lately?", "client_msg_id": "c-1" } },
+    { "expect": [
+      { "type": "chat_message", "done": true,
+        "text": "Your last notes are a budget draft and a team offsite." }
+    ] }
+  ],
+  "expect_deliveries": [
+    { "endpoint": "verify_session" },
+    { "endpoint": "authorize", "body": { "action_id": "note.open" } },
+    { "endpoint": "read_view", "body": { "view_id": "note.open" } },
+    { "endpoint": "authorize", "body": { "action_id": "note.recent" } },
+    { "endpoint": "read_view", "body": { "view_id": "note.recent" } }
+  ],
+  "expect_llm": [
+    { "shown": ["Budget draft"], "not_shown": ["note store down", "Plan the sprint"] }
+  ]
+}

@@ -60,7 +60,7 @@ read, …), falling back to `then`. Call counts run over the whole vector.
 
 Fixtures: `co-buyer` (actions only), `notes` (actions and suggestion
 points, no views), `notes-views` (views, and suggestion points that read
-them).
+them; also the fixture of the webhook vectors for `read_view`).
 
 ## Agent/binding vectors (`cases/`)
 
@@ -142,15 +142,21 @@ format extends the agent-layer case format:
   With `build_slots` set, every action's slots come from the §14.9 endpoint
   instead of local declarative configuration.
 - `host` — per-endpoint response scripts, keyed `verify_session` /
-  `authorize` / `dry_run` / `execute`. Each is an array indexed by call
-  count (or `{"sequence": [...], "then": <entry>}`), entries:
-  `{"respond": {"status": <int>, "body": <json>}}` or `{"timeout": true}`.
+  `authorize` / `dry_run` / `execute` / `build_slots` / `read_view`. Each is
+  an array indexed by call count (or `{"sequence": [...], "then": <entry>}`),
+  entries: `{"respond": {"status": <int>, "body": <json>}}`,
+  `{"timeout": true}`, or `{}` (this call gets the fixture-derived answer).
   An **unscripted endpoint defaults to fixture-derived behavior**: the
   runner's mock host serves the fixture's `scripts` block (`handler`
   `{"return": v}` → `{"outcome": "executed", "result": v}`, `{"fail": m}` →
-  `{"outcome": "rejected", "reason": m}`; `dry_run` likewise), `authorize`
-  defaults to allow, `verify_session` to
-  `200 {"principal": {"user_id": "vector-user"}}`.
+  `{"outcome": "rejected", "reason": m}`; `dry_run` likewise), `read_view`
+  serves the fixture's `views` block (`{"return": v}` →
+  `{"outcome": "data", "data": v}`, `{"fail": m}` →
+  `{"outcome": "rejected", "reason": m}`, a view without a script → `404`),
+  `authorize` defaults to allow, `verify_session` to
+  `200 {"principal": {"user_id": "vector-user"}}`. Call counts for
+  `dry_run` and `read_view` run per action and per view, as in the agent
+  layer.
 - `steps` — as the agent layer, plus stream establishment:
   `{"connect": {"headers": {...}?}}` attempts establishment with those
   client headers; `{"expect_connect": {"status": <int>}}` asserts the
@@ -159,6 +165,14 @@ format extends the agent-layer case format:
   received. Each entry: `{"endpoint", "headers"?, "body"?}` matched with
   the standard semantics (subset objects, directives). Header keys are
   lowercased. This is how §12.12/§12.13/§12.14 are asserted on the wire.
+- `expect_llm` — optional, as in the agent layer: what the model was shown.
+  This is how "nothing about a failed or refused read reaches the model"
+  (§14.10) is asserted.
+
+A service whose registry declares views reads each of them over `read_view`
+(§14.10), after an `authorize` call with the view's ID in `action_id`
+(§14.4); the `read_view_*` vectors assert both calls and what reaches the
+model.
 
 ## Webhook-host vectors (`webhook/host/`)
 
@@ -170,9 +184,12 @@ named fixture. `requests` is an ordered list:
 - `{"endpoint", "auth": "valid" | "invalid" | "none", "webhook_version"?,
    "body", "expect": {"status", "body"?}}`
 - A vector may set top-level `"optional": true` (endpoints a host MAY
-  implement, e.g. §14.9 `build_slots`): if any request in it gets a `404`,
-  the runner reports SKIP instead of FAIL — hosts without the endpoint stay
-  conformant.
+  implement, e.g. §14.9 `build_slots`, or needs only with views, §14.10
+  `read_view`): if any request in it gets a `404`, the runner reports SKIP
+  instead of FAIL — hosts without the endpoint stay conformant. The
+  `read_view` vectors use the `notes-views` fixture; a host that implements
+  `read_view` for its own views answers `404` for a view ID it does not
+  know, and gets SKIP.
 - `auth` selects the `Authorization` bearer: the configured secret, a wrong
   value, or absent. `webhook_version` overrides the
   `X-CleverHans-Webhook-Version` header (default 1).
@@ -248,7 +265,7 @@ pending suggestion), so that only scripted events change state.
 | Runner | Fixtures with views | `expect_llm` and script exhaustion | `view_reads` |
 |---|---|---|---|
 | Rust agent and binding layers (`crates/cleverhans-conformance/tests/conformance.rs`) | run | checked | checked |
-| Rust webhook re-run (`tests/webhook_conformance.rs`, agent layer through the §14 seams) | skipped, one `[SKIP]` line per vector: the §14 contract has no view reader | checked | n/a |
+| Rust webhook re-run (`tests/webhook_conformance.rs`, agent layer through the §14 seams) | run, views read over `read_view` (§14.10) | checked | checked, from the `read_view` calls the mock host answered |
 | Node (`typescript/cleverhans-node/__test__/conformance.spec.ts`) | run | checked | checked |
 | Python (`python/cleverhans-hitl/tests/test_conformance.py`) | run | checked | checked |
 

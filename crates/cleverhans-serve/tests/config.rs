@@ -380,6 +380,153 @@ mod telemetry_section {
     }
 }
 
+/// The [`schema`] plus two views (spec §4.4).
+fn schema_with_views() -> RegistrySchema {
+    let mut document: serde_json::Value =
+        serde_json::from_str(&schema().to_json_pretty()).expect("JSON");
+    document["views"] = json!([
+        {"id": "record.detail", "description": "The open record",
+         "params": [{"name": "recordId", "type": "string", "source": "context",
+                     "required": true}],
+         "authz_key": "record.read"},
+        {"id": "records.recent", "description": "The last records", "authz_key": "record.read"}
+    ]);
+    RegistrySchema::from_json(&document.to_string()).expect("valid schema with views")
+}
+
+const ACTIONS: &str = r#"
+[actions."*"]
+execute = "POST /hooks/{action}"
+dry_run = "POST /hooks/{action}/preview"
+build_slots = "POST /hooks/{action}/slots"
+"#;
+
+#[test]
+fn view_routes_resolve_from_the_wildcard_and_explicit_entries_win() {
+    set_secret();
+    let config = Config::from_toml(&with_actions(&format!(
+        r#"{ACTIONS}
+[views."*"]
+read = "POST /hooks/views/{{view}}"
+
+[views."record.detail"]
+read = "POST /special/detail"
+"#
+    )))
+    .expect("parses");
+
+    let resolved = config.resolve(&schema_with_views()).expect("resolves");
+
+    assert_eq!(resolved.views["record.detail"].read.path, "/special/detail");
+    assert_eq!(
+        resolved.views["records.recent"].read.path,
+        "/hooks/views/records.recent"
+    );
+}
+
+#[test]
+fn a_view_without_a_read_route_is_refused_and_named() {
+    set_secret();
+    let config = Config::from_toml(&with_actions(&format!(
+        r#"{ACTIONS}
+[views."record.detail"]
+read = "POST /special/detail"
+"#
+    )))
+    .expect("parses");
+
+    let err = config
+        .resolve(&schema_with_views())
+        .expect_err("records.recent has no read route");
+
+    assert!(
+        matches!(err, ConfigError::Coverage(ref msg) if msg.contains("records.recent")),
+        "got {err}"
+    );
+}
+
+#[test]
+fn unmatched_view_entry_is_refused() {
+    set_secret();
+    let config = Config::from_toml(&with_actions(&format!(
+        r#"{ACTIONS}
+[views."*"]
+read = "POST /hooks/read_view"
+
+[views."record.ghost"]
+read = "POST /nope"
+"#
+    )))
+    .expect("parses");
+
+    let err = config
+        .resolve(&schema_with_views())
+        .expect_err("ghost entry");
+
+    assert!(err.to_string().contains("record.ghost"), "got {err}");
+}
+
+#[test]
+fn a_views_table_without_views_in_the_registry_is_refused() {
+    set_secret();
+    let config = Config::from_toml(&with_actions(&format!(
+        r#"{ACTIONS}
+[views."record.detail"]
+read = "POST /hooks/read_view"
+"#
+    )))
+    .expect("parses");
+
+    let err = config.resolve(&schema()).expect_err("no such view");
+
+    assert!(err.to_string().contains("record.detail"), "got {err}");
+}
+
+#[test]
+fn view_limits_and_the_read_view_timeout_resolve() {
+    set_secret();
+    let defaults = Config::from_toml(&with_actions(&format!(
+        "{ACTIONS}
+[views.\"*\"]
+read = \"POST /hooks/read_view\"
+"
+    )))
+    .expect("parses")
+    .resolve(&schema_with_views())
+    .expect("resolves");
+    assert_eq!(
+        defaults.client.timeouts.read_view,
+        std::time::Duration::from_secs(10)
+    );
+    assert_eq!(defaults.agent.max_views_per_turn, 8);
+    assert_eq!(defaults.agent.max_view_bytes, 16_384);
+
+    let toml = with_actions(&format!(
+        "{ACTIONS}
+[views.\"*\"]
+read = \"POST /hooks/read_view\"
+         [agent]
+max_views_per_turn = 2
+max_view_bytes = 4096
+"
+    ))
+    .replace(
+        "secret_env = \"CFG_TEST_SECRET\"",
+        "secret_env = \"CFG_TEST_SECRET\"\n[upstream.timeouts]\nread_view_ms = 1500",
+    );
+    let resolved = Config::from_toml(&toml)
+        .expect("parses")
+        .resolve(&schema_with_views())
+        .expect("resolves");
+
+    assert_eq!(
+        resolved.client.timeouts.read_view,
+        std::time::Duration::from_millis(1500)
+    );
+    assert_eq!(resolved.agent.max_views_per_turn, 2);
+    assert_eq!(resolved.agent.max_view_bytes, 4096);
+}
+
 #[test]
 fn route_strings_are_validated() {
     set_secret();
@@ -398,4 +545,18 @@ title = { const = "t" }
     .expect("parses");
     let err = config.resolve(&schema()).expect_err("bad route");
     assert!(err.to_string().contains("not-a-route"), "got {err}");
+}
+
+#[test]
+fn the_annotated_example_config_parses() {
+    let path = format!("{}/example.cleverhans.toml", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).expect("read example config");
+    // Uncommenting the views example must also parse.
+    let with_views = text.replace("# [views.\"*\"]\n# read = ", "[views.\"*\"]\nread = ");
+    assert_ne!(text, with_views, "the views example is in the file");
+
+    Config::from_toml(&text).expect("example.cleverhans.toml parses");
+    let config = Config::from_toml(&with_views).expect("the views example parses");
+
+    assert!(config.views["*"].read.is_some());
 }

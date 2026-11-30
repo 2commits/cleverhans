@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cleverhans.dev/spec/webhook/v1/read_view.response.json",
+  "title": "read_view 200 response (SPEC.md §14.10)",
+  "description": "A refusal is a successful delivery, hence 200. Rejected, any non-200, timeout, or malformed body: the view is not shown and the turn goes on without it (fail closed); never retried.",
+  "type": "object",
+  "required": ["outcome"],
+  "oneOf": [
+    {
+      "properties": {
+        "outcome": { "const": "data" },
+        "data": {
+          "description": "Any JSON value: the view's data, computed side-effect-free under the principal's own data-access rules (§9.9, §12.16). Shown to the model if within the service's size bound (§4.4)."
+        }
+      },
+      "required": ["outcome", "data"]
+    },
+    {
+      "properties": {
+        "outcome": { "const": "rejected" },
+        "reason": {
+          "type": "string",
+          "description": "For the service's logs; never shown to the model."
+        }
+      },
+      "required": ["outcome"]
+    }
+  ]
+}

@@ -3,8 +3,10 @@
 The standalone CleverHans agent service (spec §10.2): host the propose-only
 HITL agent next to a backend written in **any** language. Your app
 implements the four HTTP endpoints of the host webhook contract
-(spec §14 — `verify_session`, `authorize`, `dry_run`, `execute`); this
-binary owns everything else (envelope, validation, agent loop, LLM).
+(spec §14 — `verify_session`, `authorize`, `dry_run`, `execute`), plus
+`read_view` if its registry declares views and `build_slots` where it
+wants host-authored cards; this binary owns everything else (envelope,
+validation, agent loop, LLM).
 
 ```sh
 cargo install cleverhans-serve   # installs the `cleverhans` binary

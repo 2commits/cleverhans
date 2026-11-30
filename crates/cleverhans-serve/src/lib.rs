@@ -26,7 +26,7 @@ use cleverhans_core::schema::RegistrySchema;
 use cleverhans_core::seams::{DryRunHandler, LlmProvider, SlotBuilder};
 use cleverhans_webhook::client::HostClient;
 use cleverhans_webhook::seams::{
-    WebhookAuthz, WebhookDryRun, WebhookHandler, WebhookSlots, WebhookVerifier,
+    WebhookAuthz, WebhookDryRun, WebhookHandler, WebhookSlots, WebhookVerifier, WebhookViewReader,
 };
 use cleverhans_ws::{AsyncPrincipalExtractor, agent_router_async};
 
@@ -74,16 +74,18 @@ pub fn build_app(
     // only happens when the metrics layer is installed.
     let llm: Arc<dyn LlmProvider> = Arc::new(crate::telemetry::InstrumentedLlm::new(llm));
 
-    // View reads have no webhook in the host contract yet (spec §14), so a
-    // registry that declares views cannot be served without readers.
-    if let Some(view) = schema.views.first() {
-        return Err(BuildError::Registry(format!(
-            "the registry declares view `{}`, but view readers are not available in \
-             the standalone service yet; remove the views from the document",
-            view.id
-        )));
-    }
     let mut builder = RegistryBuilder::from_schema(schema.clone());
+    // §14.10: every view is read over the host's read_view endpoint; the
+    // agent asks the authorize endpoint with the view's ID first (§14.4).
+    for def in &schema.views {
+        let view = resolved.views.get(&def.id).ok_or_else(|| {
+            BuildError::Registry(format!("no resolved read route for view `{}`", def.id))
+        })?;
+        builder = builder.attach_reader(
+            def.id.clone(),
+            WebhookViewReader::new(Arc::clone(&client), def.id.clone(), view.read.clone()),
+        );
+    }
     for def in &schema.actions {
         let action = resolved.actions.get(&def.id).ok_or_else(|| {
             BuildError::Registry(format!("no resolved routes for action `{}`", def.id))

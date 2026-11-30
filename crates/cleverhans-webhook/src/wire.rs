@@ -46,6 +46,8 @@ pub enum SeamKind {
     Execute,
     /// §14.9.
     BuildSlots,
+    /// §14.10.
+    ReadView,
 }
 
 /// `authorize` / `dry_run` request body (spec §14.4–14.5).
@@ -57,7 +59,8 @@ pub struct SeamRequest {
     pub kind: SeamKind,
     /// The session this call belongs to.
     pub session_id: String,
-    /// A registered action ID.
+    /// A registered action ID; for an `authorize` call before a view read,
+    /// the view's ID (§4.4, §14.4).
     pub action_id: String,
     /// Fully validated, context-filled params.
     pub params: JsonMap,
@@ -114,6 +117,44 @@ pub struct BuildSlotsResponse {
     /// Slot name → value for the action's block type; MUST pass the block
     /// slot schema (§7.1 step 4).
     pub slots: JsonMap,
+}
+
+/// `read_view` request body (spec §14.10). It names the view in `view_id`
+/// and carries no `action_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadViewRequest {
+    /// Always [`WEBHOOK_VERSION`].
+    pub webhook_version: u32,
+    /// Always [`SeamKind::ReadView`].
+    pub kind: SeamKind,
+    /// The session this call belongs to.
+    pub session_id: String,
+    /// A registered view ID (spec §4.4).
+    pub view_id: String,
+    /// The view's context-filled params.
+    pub params: JsonMap,
+    /// Verbatim echo of the `verify_session` principal.
+    pub principal: Value,
+}
+
+/// `read_view` 200 response body (spec §14.10), tagged by `outcome`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReadViewResponse {
+    /// The view's data, computed side-effect-free under the principal's
+    /// own data-access rules.
+    Data {
+        /// Any JSON value; shown to the model if within the size bound.
+        data: Value,
+    },
+    /// The host refused the read. A successful delivery; the view is not
+    /// shown.
+    Rejected {
+        /// Optional host-authored reason, for the service's logs only. It
+        /// is never shown to the model.
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// `authorize` 200 response body (spec §14.4).

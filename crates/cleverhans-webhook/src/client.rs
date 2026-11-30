@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use crate::wire::{
     AuthorizeResponse, BuildSlotsRequest, BuildSlotsResponse, DryRunResponse, ExecuteRequest,
-    ExecuteResponse, SeamRequest, VerifySessionRequest, VerifySessionResponse, WEBHOOK_VERSION,
+    ExecuteResponse, ReadViewRequest, ReadViewResponse, SeamRequest, VerifySessionRequest,
+    VerifySessionResponse, WEBHOOK_VERSION,
 };
 
 /// One host endpoint as `"METHOD /path"` deployment configuration.
@@ -59,6 +60,8 @@ pub struct Timeouts {
     pub execute: Duration,
     /// `build_slots` (default 10 s).
     pub build_slots: Duration,
+    /// `read_view` (default 10 s).
+    pub read_view: Duration,
 }
 
 impl Default for Timeouts {
@@ -69,6 +72,7 @@ impl Default for Timeouts {
             dry_run: Duration::from_secs(10),
             execute: Duration::from_secs(30),
             build_slots: Duration::from_secs(10),
+            read_view: Duration::from_secs(10),
         }
     }
 }
@@ -393,6 +397,21 @@ impl HostClient {
         request: &BuildSlotsRequest,
     ) -> Result<BuildSlotsResponse, DeliveryError> {
         self.deliver_json("build_slots", route, self.timeouts.build_slots, request)
+            .await
+    }
+
+    /// Delivers a `read_view` call (§14.10).
+    ///
+    /// # Errors
+    ///
+    /// Any [`DeliveryError`]; callers MUST fail closed (§14.10: the view is
+    /// not shown) — never retried.
+    pub async fn read_view(
+        &self,
+        route: &Route,
+        request: &ReadViewRequest,
+    ) -> Result<ReadViewResponse, DeliveryError> {
+        self.deliver_json("read_view", route, self.timeouts.read_view, request)
             .await
     }
 
