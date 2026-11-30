@@ -57,6 +57,7 @@ The wire-visible registry (blocks, actions, params, context mappings — everyth
 - `source: "context"` params are filled by the framework from `context_params` (a param → context-path map: `route`, `selected_record_id`, `view_type`, `params.<key>`, `extensions.<key>`); the model never sees or writes them. `source: "utterance"` params are the only ones exposed to the model.
 - Every `mutates: true` action must have a dry-run handler; `.build()` rejects otherwise. A non-mutating action with a dry-run is also rejected.
 - Avoid `__` in action ids — LLM providers mangle `.` → `__` for tool-name rules.
+- Optional `views` (spec §4.4: `id`, `description`, context-sourced `params`, `authz_key`) and `suggestions` (spec §4.5: `id`, `description`, `views`, and exactly one of `value: <type>` or a non-empty `actions` list). Actions, views and suggestion points share one ID namespace. Each view needs a reader: `.attach_reader(view_ids::X, |params: JsonMap, user: MyUser| async move { Ok(json!({...})) })`; it runs as the user after authz and mandate, with the view ID in place of the action ID. A chat turn reads the views named in `context.views`; a `request_suggestion { suggestion_id, request_id }` reads the point's views and is answered by exactly one `suggestion_result`. View readers exist only in the Rust library: the Node/Python bindings and `cleverhans serve` refuse a registry with views (suggestion points without views work everywhere). Guide: `docs/views-and-suggestions.md`.
 - An optional top-level `"$schema"` key may point at the document's JSON Schema (`spec/schemas/registry.json` in the CleverHans repo, or a local copy) for editor validation and autocomplete; the loader accepts it and carries it through unchanged.
 
 Building programmatically instead (`Registry::builder().block(...).action(...)`) is still supported and interchangeable — `.context_param(name, path)` sets the mapping.
@@ -73,7 +74,7 @@ cargo run -p cleverhans-codegen -- --schema registry.json \
 
 No Rust toolchain? The same codegen ships in the bindings: `npx cleverhans-codegen --schema registry.json --ts out.ts` (from `@cleverhans/node`) and `cleverhans_agent.generate_types(registry, target)` (PyPI `cleverhans-hitl`).
 
-The Rust module (`--rs`) gives you `action_ids::DOCUMENT_RENAME` constants (typo'd `bind` id → compile error) and per-action params structs like `DocumentRenameParams` (serde `Deserialize`, `deny_unknown_fields`, string-enum params become generated enums). Pin freshness with a golden test comparing `rust_module(&schema.actions, &schema.blocks)` against the committed file, or `--check` in CI.
+The Rust module (`--rs`) gives you `action_ids::DOCUMENT_RENAME` constants (typo'd `bind` id → compile error) and per-action params structs like `DocumentRenameParams` (serde `Deserialize`, `deny_unknown_fields`, string-enum params become generated enums). With views or suggestion points it also gives `view_ids::…` and `suggestion_ids::…` (TS/Python: `ViewId` / `SuggestionId` unions). Pin freshness with a golden test comparing `rust_schema_module(&schema)` against the committed file, or `--check` in CI.
 
 ### 3. Attach handlers — `.bind()` with named setters
 
@@ -184,7 +185,7 @@ Eval cases (action-mapping accuracy against a real model) are a JSON array — u
 ]
 ```
 
-Param match is a subset. Run: `cargo run -p cleverhans-demo -- eval crates/cleverhans-demo/eval-cases.json` (exits non-zero on any failure). Programmatic: `cleverhans::evals::{load_cases, run_suite}`.
+Param match is a subset. Two more kinds: `{"kind": "answer", "contains": [..], "not_contains": [..]}` for a question in a context that names views (no proposal allowed), and suggestion cases with `"suggestion_id"` instead of `"utterance"` and `{"kind": "suggestion", "status": "suggested", "value": {"contains": [..], "not_contains": [..], "max_length": N}, "action_ids": [..]}` (all optional except `status`). Run: `cargo run -p cleverhans-demo -- eval crates/cleverhans-demo/eval-cases.json` (exits non-zero on any failure). Programmatic: `cleverhans::evals::{load_cases, run_suite}`.
 
 ## TypeScript frontend
 

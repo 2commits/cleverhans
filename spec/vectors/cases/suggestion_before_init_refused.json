@@ -1,0 +1,41 @@
+{
+  "name": "suggestion_before_init_refused",
+  "description": "request_suggestion is envelope traffic like any other: before init it is answered with an unrecoverable init_required error and the session closes.",
+  "spec": [
+    "6.1",
+    "6.2"
+  ],
+  "layer": "binding",
+  "fixture": "notes",
+  "llm": [],
+  "authz": {
+    "default": "allow"
+  },
+  "frames": [
+    {
+      "json": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.title.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "json": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/"
+        }
+      }
+    }
+  ],
+  "expect": [
+    {
+      "type": "error",
+      "code": "init_required",
+      "recoverable": false
+    }
+  ],
+  "expect_close": true,
+  "executions": []
+}

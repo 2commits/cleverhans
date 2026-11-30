@@ -5,10 +5,14 @@
 //! slots (`NotRequired` for optional fields), and an `ACTIONS` metadata
 //! dict. Structural `TypedDict`s (not dataclasses) because params/slots are
 //! plain JSON dicts at the FFI boundary — no construct/convert churn.
+//!
+//! [`python_schema_module`] takes the whole document and adds, when the
+//! document has them, `ViewId` and `SuggestionId` `Literal` unions.
 
 use std::fmt::Write as _;
 
 use cleverhans_core::registry::{ActionDef, BlockDef, ParamSource, ValueType};
+use cleverhans_core::schema::RegistrySchema;
 
 use crate::pascal_ident;
 
@@ -173,9 +177,51 @@ pub fn python_module<'a>(
     out
 }
 
+/// Renders the full generated Python module for a registry document.
+///
+/// The output is [`python_module`] for the document's actions and blocks,
+/// followed by a `ViewId` union when the document has views and a
+/// `SuggestionId` union when it has suggestion points. A document with
+/// neither yields exactly the [`python_module`] output. IDs are emitted in
+/// document order; an exported schema is ID-sorted.
+#[must_use]
+pub fn python_schema_module(schema: &RegistrySchema) -> String {
+    let mut out = python_module(&schema.actions, &schema.blocks);
+    if !schema.views.is_empty() {
+        let _ = writeln!(&mut out, "\n# View IDs of the registry (spec §4.4).");
+        literal_union(
+            &mut out,
+            "ViewId",
+            &schema
+                .views
+                .iter()
+                .map(|v| v.id.clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    if !schema.suggestions.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "\n# Suggestion point IDs of the registry, as sent in `RequestSuggestion` (spec §4.5)."
+        );
+        literal_union(
+            &mut out,
+            "SuggestionId",
+            &schema
+                .suggestions
+                .iter()
+                .map(|s| s.id.clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use cleverhans_core::registry::{ParamSpec, SlotSpec};
+    use std::collections::BTreeMap;
+
+    use cleverhans_core::registry::{ParamSpec, SlotSpec, SuggestionDef, ViewDef};
 
     use super::*;
 
@@ -287,6 +333,63 @@ mod tests {
         assert!(
             module.contains("    title: str\n    detail: NotRequired[str]"),
             "missing slot fields in:\n{module}"
+        );
+    }
+
+    fn deal_view() -> ViewDef {
+        ViewDef {
+            id: "deal.summary".to_owned(),
+            description: "The open deal".to_owned(),
+            params: Vec::new(),
+            authz_key: "deal".to_owned(),
+        }
+    }
+
+    fn title_suggestion() -> SuggestionDef {
+        SuggestionDef {
+            id: "deal.titleSuggestion".to_owned(),
+            description: "Suggest a title".to_owned(),
+            views: vec!["deal.summary".to_owned()],
+            value: Some(ValueType::String),
+            actions: None,
+        }
+    }
+
+    fn schema(views: Vec<ViewDef>, suggestions: Vec<SuggestionDef>) -> RegistrySchema {
+        RegistrySchema {
+            schema_uri: None,
+            spec_version: cleverhans_core::SPEC_VERSION.to_owned(),
+            blocks: vec![confirm_block()],
+            actions: vec![remove_action()],
+            views,
+            suggestions,
+            context_params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn schema_module_emits_view_and_suggestion_id_literals() {
+        let module = python_schema_module(&schema(vec![deal_view()], vec![title_suggestion()]));
+
+        assert!(
+            module.contains(
+                "# View IDs of the registry (spec §4.4).\nViewId = Literal[\"deal.summary\"]"
+            ),
+            "missing ViewId literal in:\n{module}"
+        );
+        assert!(
+            module.contains("SuggestionId = Literal[\"deal.titleSuggestion\"]"),
+            "missing SuggestionId literal in:\n{module}"
+        );
+    }
+
+    #[test]
+    fn schema_module_without_views_or_suggestions_equals_python_module() {
+        let document = schema(Vec::new(), Vec::new());
+
+        assert_eq!(
+            python_schema_module(&document),
+            python_module(&document.actions, &document.blocks)
         );
     }
 }

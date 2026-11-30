@@ -1,0 +1,101 @@
+{
+  "name": "suggestion_shows_no_history",
+  "description": "A suggestion request does not show the chat history to the model, and offers only the point's tool; a chat turn offers every action.",
+  "spec": [
+    "5"
+  ],
+  "layer": "agent",
+  "fixture": "notes",
+  "llm": [
+    [
+      {
+        "text": "Noted."
+      }
+    ],
+    [
+      {
+        "tool_call": {
+          "name": "note.title.suggest",
+          "arguments": {
+            "value": "Sprint planning"
+          }
+        }
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "user_message",
+        "text": "remember the codeword pelican",
+        "client_msg_id": "c-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "chat_message",
+          "done": true,
+          "text": "Noted."
+        }
+      ]
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.title.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.title.suggest",
+          "status": "suggested",
+          "value": "Sprint planning"
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.archive",
+        "note.delete",
+        "note.pin"
+      ],
+      "shown": [
+        "codeword pelican"
+      ]
+    },
+    {
+      "tools": [
+        "note.title.suggest"
+      ],
+      "not_shown": [
+        "codeword pelican",
+        "Noted."
+      ]
+    }
+  ],
+  "executions": []
+}

@@ -11,6 +11,13 @@
 //! - [`rust_module`] — Rust ID constants + typed params structs (for
 //!   `cleverhans_core::seams::typed_handler`)
 //!
+//! Each has a variant that takes the whole document:
+//! [`typescript_schema_module`], [`python_schema_module`] and
+//! [`rust_schema_module`]. They emit the same module, plus typed IDs for the
+//! document's views (spec §4.4) and suggestion points (§4.5) when it has
+//! them. A document with neither gives the same output as the plain
+//! function. The CLI uses these.
+//!
 //! Apps run the bundled CLI (`cargo run -p cleverhans-codegen -- --schema
 //! registry.json --ts out.ts --py out.py --rs out.rs`) or call the emitters
 //! from a build script.
@@ -19,9 +26,9 @@ mod py;
 mod rs;
 mod ts;
 
-pub use py::python_module;
-pub use rs::rust_module;
-pub use ts::typescript_module;
+pub use py::{python_module, python_schema_module};
+pub use rs::{rust_module, rust_schema_module};
+pub use ts::{typescript_module, typescript_schema_module};
 
 /// Converts an inert key like `transaction.coBuyer.remove` into an
 /// identifier prefix like `TransactionCoBuyerRemove`.

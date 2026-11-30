@@ -9,7 +9,7 @@
 #   # connects unchanged)
 #   CLEVERHANS_UPSTREAM_SECRET=dev-secret ANTHROPIC_API_KEY=... \
 #     cargo run -p cleverhans-serve --bin cleverhans -- serve \
-#       --registry crates/cleverhans-demo/registry.json \
+#       --registry crates/cleverhans-demo/registry.serve.json \
 #       --config crates/cleverhans-demo/serve.cleverhans.toml \
 #       --bind 127.0.0.1:8787
 #
@@ -20,6 +20,11 @@
 # Renames/publishes/deletes then execute in the host's store over the
 # webhooks and fold back into the playground page. Restart the host to
 # reseed.
+#
+# `registry.serve.json` is `registry.json` without its views and without
+# the suggestion points that read them: the §14 webhook contract has no
+# view reader yet, so `cleverhans serve` refuses a registry with views.
+# A test in `tests/registry_schema.rs` keeps the two files in step.
 
 [server]
 bind = "127.0.0.1:8787"

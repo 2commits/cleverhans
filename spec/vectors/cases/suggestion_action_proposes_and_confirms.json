@@ -1,0 +1,129 @@
+{
+  "name": "suggestion_action_proposes_and_confirms",
+  "description": "An action point yields ordinary proposals that carry the request_id; the SuggestionResult lists them, and a confirm executes through the normal lifecycle.",
+  "spec": [
+    "4.5",
+    "6.3",
+    "6.4",
+    "7.1",
+    "7.3",
+    "12.3"
+  ],
+  "layer": "agent",
+  "fixture": "notes",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "note.archive",
+          "arguments": {}
+        }
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.tidy.suggest",
+        "request_id": "rq-2"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "action_proposal",
+          "proposal_id": {
+            "$bind": "P"
+          },
+          "action_id": "note.archive",
+          "request_id": "rq-2",
+          "params": {
+            "$exact": {
+              "noteId": "n-1"
+            }
+          },
+          "block_type": "confirm",
+          "slots": {
+            "title": "Archive note",
+            "detail": "Archive the note"
+          },
+          "preview": {
+            "affected_count": 1
+          }
+        },
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-2",
+          "suggestion_id": "note.tidy.suggest",
+          "status": "suggested",
+          "value": {
+            "$absent": true
+          },
+          "proposal_ids": [
+            {
+              "$ref": "P"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "send": {
+        "type": "confirm_action",
+        "proposal_id": {
+          "$ref": "P"
+        }
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "proposal_state_changed",
+          "proposal_id": {
+            "$ref": "P"
+          },
+          "state": "executed",
+          "result": {
+            "$exact": {
+              "archived": true
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.archive",
+        "note.pin"
+      ]
+    }
+  ],
+  "executions": [
+    {
+      "action_id": "note.archive",
+      "params": {
+        "noteId": "n-1"
+      }
+    }
+  ]
+}

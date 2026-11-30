@@ -1,0 +1,75 @@
+{
+  "name": "suggestion_value_null_refused",
+  "description": "null is not a value: a null value is refused like a mistyped one, and the request ends with status none when the model then answers in text.",
+  "spec": [
+    "4.5",
+    "6.3",
+    "12.18"
+  ],
+  "layer": "agent",
+  "fixture": "notes",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "note.title.suggest",
+          "arguments": {
+            "value": null
+          }
+        }
+      }
+    ],
+    [
+      {
+        "text": "Nothing to suggest."
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.title.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.title.suggest",
+          "status": "none",
+          "value": {
+            "$absent": true
+          },
+          "proposal_ids": {
+            "$exact": []
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {},
+    {}
+  ],
+  "executions": []
+}

@@ -5,12 +5,13 @@
 //! OLLAMA_MODEL=qwen3    cargo run -p cleverhans-demo -- serve
 //! OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_MODEL=<model> cargo run -p cleverhans-demo -- serve
 //! ANTHROPIC_API_KEY=... cargo run -p cleverhans-demo -- eval crates/cleverhans-demo/eval-cases.json
+//! OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_MODEL=<model> cargo run -p cleverhans-demo -- eval crates/cleverhans-demo/eval-cases.json
 //! cargo run -p cleverhans-demo -- host   # §14 webhook host for `cleverhans serve`
 //! ```
 //!
 //! `serve` hosts the chat page on <http://127.0.0.1:8787> and the envelope
-//! stream at `/agent`. `eval` runs the action-mapping suite and exits
-//! non-zero if any case fails. `host` exposes the same document store
+//! stream at `/agent`. `eval` runs the eval suite (actions, answers from
+//! views, suggestions) and exits non-zero if any case fails. `host` exposes the same document store
 //! through the spec §14 webhook contract, as the stateful backend for
 //! testing the standalone `cleverhans serve` binary (see
 //! `serve.cleverhans.toml` beside this crate).

@@ -1,0 +1,85 @@
+{
+  "name": "notes",
+  "registry": {
+    "spec_version": "0.1",
+    "blocks": [
+      {
+        "block_type": "confirm",
+        "slots": [
+          { "name": "title", "type": "string", "required": true },
+          { "name": "detail", "type": "string", "required": false }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "note.archive",
+        "description": "Archive the open note",
+        "params": [
+          { "name": "noteId", "type": "string", "source": "context", "required": true }
+        ],
+        "block_type": "confirm",
+        "mutates": true,
+        "authz_key": "note.archive"
+      },
+      {
+        "id": "note.delete",
+        "description": "Delete the open note for good",
+        "params": [
+          { "name": "noteId", "type": "string", "source": "context", "required": true }
+        ],
+        "block_type": "confirm",
+        "mutates": true,
+        "authz_key": "note.delete"
+      },
+      {
+        "id": "note.pin",
+        "description": "Pin the open note to the top of the list",
+        "params": [
+          { "name": "noteId", "type": "string", "source": "context", "required": true }
+        ],
+        "block_type": "confirm",
+        "mutates": false,
+        "authz_key": "note.pin"
+      }
+    ],
+    "suggestions": [
+      {
+        "id": "note.tidy.suggest",
+        "description": "Suggest what to do with the open note: archive it or pin it",
+        "actions": ["note.archive", "note.pin"]
+      },
+      {
+        "id": "note.title.suggest",
+        "description": "Suggest a short title for the open note",
+        "value": "string"
+      }
+    ],
+    "context_params": {
+      "noteId": "selected_record_id"
+    }
+  },
+  "scripts": {
+    "note.archive": {
+      "handler": { "return": { "archived": true } },
+      "dry_run": { "preview": { "affected_count": 1, "summary": "Archive the note" } },
+      "slots": {
+        "title": { "const": "Archive note" },
+        "detail": { "preview": "summary" }
+      }
+    },
+    "note.delete": {
+      "handler": { "return": { "deleted": true } },
+      "dry_run": { "preview": { "affected_count": 1 } },
+      "slots": {
+        "title": { "const": "Delete note" }
+      }
+    },
+    "note.pin": {
+      "handler": { "return": { "pinned": true } },
+      "slots": {
+        "title": { "const": "Pin note" }
+      }
+    }
+  }
+}

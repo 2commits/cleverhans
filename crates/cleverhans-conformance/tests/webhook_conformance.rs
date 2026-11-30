@@ -73,10 +73,22 @@ async fn every_agent_case_passes_through_the_webhook_seams() {
         if vector.layer != Layer::Agent {
             continue;
         }
-        ran += 1;
         let fixture = fixtures
             .get(&vector.fixture)
             .unwrap_or_else(|| panic!("unknown fixture `{}`", vector.fixture));
+        // The §14 contract has no view reader yet (`cleverhans serve`
+        // refuses views): say so per vector instead of skipping silently.
+        if fixture.declares_views() {
+            let line = format!(
+                "[SKIP] {file}: fixture `{}` declares views; the webhook seams have no \
+                 view reader",
+                fixture.name
+            );
+            eprintln!("{line}");
+            lines.push(line);
+            continue;
+        }
+        ran += 1;
         match run_agent_vector_via_webhooks(fixture, vector).await {
             Ok(()) => lines.push(format!("[PASS] {file}")),
             Err(err) => {
@@ -87,6 +99,7 @@ async fn every_agent_case_passes_through_the_webhook_seams() {
     }
     assert!(ran > 0, "no agent-layer vectors found");
     report(failures, ran, &lines);
+    eprintln!("{ran} agent-layer vector(s) passed through the webhook seams");
 }
 
 #[tokio::test]

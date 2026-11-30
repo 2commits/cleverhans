@@ -107,18 +107,9 @@ pub fn parse_agent_config(json: &str) -> Result<AgentConfig, serde_json::Error> 
 pub fn generate_types(schema_json: &str, target: &str) -> Result<String, String> {
     let schema = RegistrySchema::from_json(schema_json).map_err(|err| err.to_string())?;
     match target {
-        "typescript" | "ts" => Ok(cleverhans_codegen::typescript_module(
-            &schema.actions,
-            &schema.blocks,
-        )),
-        "python" | "py" => Ok(cleverhans_codegen::python_module(
-            &schema.actions,
-            &schema.blocks,
-        )),
-        "rust" | "rs" => Ok(cleverhans_codegen::rust_module(
-            &schema.actions,
-            &schema.blocks,
-        )),
+        "typescript" | "ts" => Ok(cleverhans_codegen::typescript_schema_module(&schema)),
+        "python" | "py" => Ok(cleverhans_codegen::python_schema_module(&schema)),
+        "rust" | "rs" => Ok(cleverhans_codegen::rust_schema_module(&schema)),
         other => Err(format!(
             "unknown codegen target `{other}` (typescript | python | rust)"
         )),

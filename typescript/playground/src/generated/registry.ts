@@ -62,3 +62,9 @@ export const ACTIONS: {
   "document.rename": { blockType: "confirm", mutates: true },
   "documents.deleteByStatus": { blockType: "bulk_preview", mutates: true },
 };
+
+/** View IDs of the registry (spec §4.4). */
+export type ViewId = "document.open" | "documents.list";
+
+/** Suggestion point IDs of the registry, as sent in `RequestSuggestion` (spec §4.5). */
+export type SuggestionId = "document.review.suggest" | "document.title.suggest";

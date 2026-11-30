@@ -71,6 +71,35 @@
       "authz_key": "documents.delete"
     }
   ],
+  "views": [
+    {
+      "id": "document.open",
+      "description": "The document the user has open: its title, its status (draft, published or archived) and its text.",
+      "params": [
+        { "name": "documentId", "type": "string", "source": "context", "required": true }
+      ],
+      "authz_key": "document.read"
+    },
+    {
+      "id": "documents.list",
+      "description": "Every document in the workspace: title and status.",
+      "authz_key": "document.read"
+    }
+  ],
+  "suggestions": [
+    {
+      "id": "document.review.suggest",
+      "description": "Review the open document and propose the next step: publish it when its text reads as finished and ready for readers, archive it when its text says it is obsolete. Propose nothing when neither fits, and say why in one short sentence.",
+      "views": ["document.open"],
+      "actions": ["document.publish", "document.archive"]
+    },
+    {
+      "id": "document.title.suggest",
+      "description": "Suggest a short, clear title for the open document, based on its text. At most eight words, no quotes.",
+      "views": ["document.open"],
+      "value": "string"
+    }
+  ],
   "context_params": {
     "documentId": "selected_record_id"
   }

@@ -1,0 +1,81 @@
+{
+  "name": "suggestion_reads_its_own_views",
+  "description": "A suggestion request reads the views its point declares and not the views the context names; it offers only the point's actions.",
+  "spec": [
+    "4.4",
+    "4.5",
+    "5"
+  ],
+  "layer": "agent",
+  "fixture": "notes-views",
+  "llm": [
+    [
+      {
+        "text": "Nothing to tidy."
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail",
+          "views": [
+            "note.open"
+          ]
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.tidy.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.tidy.suggest",
+          "status": "none",
+          "proposal_ids": {
+            "$exact": []
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.archive"
+      ],
+      "shown": [
+        "Budget draft"
+      ],
+      "not_shown": [
+        "sprint demo",
+        "sprint retro"
+      ]
+    }
+  ],
+  "view_reads": [
+    {
+      "view_id": "note.recent",
+      "params": {}
+    }
+  ],
+  "executions": []
+}

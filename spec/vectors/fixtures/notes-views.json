@@ -1,0 +1,87 @@
+{
+  "name": "notes-views",
+  "registry": {
+    "spec_version": "0.1",
+    "blocks": [
+      {
+        "block_type": "confirm",
+        "slots": [
+          { "name": "title", "type": "string", "required": true }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "note.archive",
+        "description": "Archive the open note",
+        "params": [
+          { "name": "noteId", "type": "string", "source": "context", "required": true }
+        ],
+        "block_type": "confirm",
+        "mutates": false,
+        "authz_key": "note.archive"
+      }
+    ],
+    "views": [
+      {
+        "id": "note.broken",
+        "description": "Notes from a store that is down",
+        "authz_key": "note.read"
+      },
+      {
+        "id": "note.open",
+        "description": "The note the user has open: title and text",
+        "params": [
+          { "name": "noteId", "type": "string", "source": "context", "required": true }
+        ],
+        "authz_key": "note.read"
+      },
+      {
+        "id": "note.recent",
+        "description": "The titles of the user's last notes",
+        "authz_key": "note.read"
+      }
+    ],
+    "suggestions": [
+      {
+        "id": "note.tidy.suggest",
+        "description": "Suggest what to do with the open note, given the last notes",
+        "views": ["note.recent"],
+        "actions": ["note.archive"]
+      },
+      {
+        "id": "note.title.suggest",
+        "description": "Suggest a short title for the open note",
+        "views": ["note.open"],
+        "value": "string"
+      }
+    ],
+    "context_params": {
+      "noteId": "selected_record_id"
+    }
+  },
+  "scripts": {
+    "note.archive": {
+      "handler": { "return": { "archived": true } },
+      "slots": {
+        "title": { "const": "Archive note" }
+      }
+    }
+  },
+  "views": {
+    "note.broken": {
+      "read": { "fail": "store unavailable" }
+    },
+    "note.open": {
+      "read": {
+        "sequence": [
+          { "return": { "title": "Weekly review", "text": "Plan the sprint demo" } }
+        ],
+        "then": { "return": { "title": "Weekly review", "text": "Plan the sprint retro" } }
+      }
+    },
+    "note.recent": {
+      "read": { "return": { "titles": ["Budget draft", "Team offsite"] } }
+    }
+  }
+}

@@ -16,7 +16,7 @@ pub mod mock_host;
 pub mod runner;
 pub mod webhook_vector;
 
-pub use fixture::{ExecutionLog, Fixture, Vector, build_agent};
+pub use fixture::{ExecutionLog, Fixture, ReadLog, ScriptedAgent, Vector, build_agent};
 pub use host_check::{HostCheckOutcome, HostCheckTarget, HostVector, run_host_vector};
 pub use mock_host::MockHost;
 pub use runner::run_vector;
