@@ -143,7 +143,13 @@ class Agent:
         own read path under the principal's data-access rules. An
         exception, :class:`Rejected` included, is a reader failure: the view
         is not shown for this turn and nothing of the error reaches the
-        model."""
+        model.
+
+        ``llm`` is a provider spec or a callable. The ``anthropic``,
+        ``ollama`` and ``openai`` specs take ``timeout_secs`` (deadline of a
+        whole completion, default 60) and ``idle_timeout_secs`` (longest
+        wait for the next piece of a streamed answer, default 30), both
+        optional whole seconds; any other value raises ``ValueError``."""
         llm_spec_json = json.dumps(llm) if isinstance(llm, Mapping) else None
         llm_callable = None if isinstance(llm, Mapping) else llm
         self._native = PyAgent(

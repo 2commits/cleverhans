@@ -34,6 +34,13 @@ The validation pipeline, state machine, and agent loop run in the shared Rust
 core (`cleverhans-core`); this package is a thin asyncio-native binding over
 it. Handlers, view readers and the LLM callable may be sync or `async def`.
 
+The `anthropic`, `ollama` and `openai` LLM specs take two optional timeouts
+in whole seconds: `timeout_secs`, the deadline of a whole completion
+(default 60), and `idle_timeout_secs`, the longest wait for the next piece
+of a streamed answer (default 30). The connect timeout is 10 s. A timeout
+that fires is a provider error: `llm_error` in a chat turn, `failed` for a
+suggestion.
+
 `view_readers` holds one reader per view ID: `(params, principal) -> data`,
 the app's own read path under the user's permissions. A view without a
 reader, or a reader for an ID that is not a view, fails construction. A

@@ -295,6 +295,36 @@ describe("view readers", () => {
   });
 });
 
+describe("llm timeouts", () => {
+  it("a built-in provider takes the deadline and idle timeout in seconds", () => {
+    expect(() =>
+      makeAgent(async () => ({}), {
+        llm: { provider: "ollama", model: "qwen3", timeout_secs: 45, idle_timeout_secs: 10 },
+      }),
+    ).not.toThrow();
+  });
+
+  it("a timeout that is not a positive whole number fails construction", () => {
+    for (const bad of [0, -1, 1.5]) {
+      expect(() =>
+        makeAgent(async () => ({}), {
+          llm: {
+            provider: "openai",
+            model: "m",
+            base_url: "http://localhost:8000/v1",
+            timeout_secs: bad,
+          },
+        }),
+      ).toThrow(/`timeout_secs` as a positive whole number of seconds/);
+      expect(() =>
+        makeAgent(async () => ({}), {
+          llm: { provider: "anthropic", api_key: "k", idle_timeout_secs: bad },
+        }),
+      ).toThrow(/`idle_timeout_secs` as a positive whole number of seconds/);
+    }
+  });
+});
+
 class FakeSocket implements AgentSocket {
   sent: JsonObject[] = [];
   closes: [number | undefined, string | undefined][] = [];

@@ -39,6 +39,12 @@ new WebSocketServer({ port: 8788, path: "/agent" }).on("connection", (ws, reques
   resolves `true` once the session is over, and `session.closeCode` /
   `session.closeReason` say how to close.
 - Throw `Rejected` from a handler to decline as a business rule.
+- `llm` — the `anthropic`, `ollama` and `openai` providers take two optional
+  timeouts in whole seconds: `timeout_secs`, the deadline of a whole
+  completion (default 60), and `idle_timeout_secs`, the longest wait for the
+  next piece of a streamed answer (default 30). The connect timeout is 10 s.
+  A timeout that fires is a provider error: `llm_error` in a chat turn,
+  `failed` for a suggestion.
 - `viewReaders` — one reader per view ID (`ViewReader`: `(params,
   principal)`, sync or async), the app's own read path under the user's
   permissions. A view without a reader, or a reader for an ID that is not a
