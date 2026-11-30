@@ -3,6 +3,7 @@
 //! and secrets are only ever named indirectly via `*_env` fields.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -190,6 +191,14 @@ pub struct LlmSection {
     /// Scripted turns (scripted — keyless host-app CI).
     #[serde(default)]
     pub script: Option<Vec<Vec<LlmItem>>>,
+    /// Deadline of a whole completion in seconds (anthropic, ollama,
+    /// openai; default 60).
+    #[serde(default)]
+    pub timeout_secs: Option<NonZeroU64>,
+    /// Longest wait for the next piece of a streamed answer in seconds
+    /// (anthropic, ollama, openai; default 30).
+    #[serde(default)]
+    pub idle_timeout_secs: Option<NonZeroU64>,
 }
 
 impl LlmSection {
@@ -209,6 +218,8 @@ impl LlmSection {
                 Ok(cleverhans::llm::LlmSpec::Anthropic {
                     api_key,
                     model: self.model.clone(),
+                    timeout_secs: self.timeout_secs,
+                    idle_timeout_secs: self.idle_timeout_secs,
                 })
             }
             "ollama" => Ok(cleverhans::llm::LlmSpec::Ollama {
@@ -217,6 +228,8 @@ impl LlmSection {
                     .clone()
                     .ok_or_else(|| ConfigError::Llm("ollama requires `model`".to_owned()))?,
                 base_url: self.base_url.clone(),
+                timeout_secs: self.timeout_secs,
+                idle_timeout_secs: self.idle_timeout_secs,
             }),
             "openai" => {
                 let model = self
@@ -237,6 +250,8 @@ impl LlmSection {
                     model,
                     base_url,
                     api_key,
+                    timeout_secs: self.timeout_secs,
+                    idle_timeout_secs: self.idle_timeout_secs,
                 })
             }
             "scripted" => Ok(cleverhans::llm::LlmSpec::Scripted {

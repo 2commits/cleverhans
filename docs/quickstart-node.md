@@ -39,7 +39,9 @@ const agent = new Agent({
   // or { provider: "ollama", model: "qwen3" }, an OpenAI-compatible server
   // such as vLLM: { provider: "openai", model, base_url:
   // "http://localhost:8000/v1", api_key? }, a {provider: "scripted"}
-  // script for tests, or an async callback for a custom gateway
+  // script for tests, or an async callback for a custom gateway.
+  // The HTTP providers take timeout_secs (whole completion, default 60)
+  // and idle_timeout_secs (gap in a streamed answer, default 30).
 });
 
 const wss = new WebSocketServer({ port: 8788, path: "/agent" });

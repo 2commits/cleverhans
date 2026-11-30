@@ -23,6 +23,8 @@ agent = cleverhans_agent.Agent(
     # or your own OpenAI-compatible server (vLLM, SGLang, NIM, …):
     # llm={"provider": "openai", "model": "<model>",
     #      "base_url": "http://localhost:8000/v1"},   # + "api_key" if needed
+    # The HTTP providers take "timeout_secs" (whole completion, default 60)
+    # and "idle_timeout_secs" (gap in a streamed answer, default 30).
 )
 
 app = FastAPI()

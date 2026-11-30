@@ -1,6 +1,8 @@
 //! Error types for registry construction, validation, execution, and the
 //! proposal state machine.
 
+use std::time::Duration;
+
 use crate::proposal::ProposalState;
 
 /// Errors raised while building a [`crate::registry::Registry`].
@@ -202,6 +204,34 @@ pub enum LlmError {
     /// The provider call failed (network, auth, quota, malformed reply, …).
     #[error("llm provider error: {0}")]
     Provider(String),
+    /// A provider timeout fired (see [`crate::timeouts::LlmTimeouts`]).
+    #[error("llm provider timeout: {}", timeout_message(*.kind, *.after))]
+    Timeout {
+        /// Which timeout fired.
+        kind: LlmTimeout,
+        /// The configured duration that ran out.
+        after: Duration,
+    },
+}
+
+/// The timeout behind an [`LlmError::Timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmTimeout {
+    /// No connection to the server within the connect timeout.
+    Connect,
+    /// The completion did not end within the deadline, counted from the
+    /// request until the end of the answer.
+    Deadline,
+    /// A streamed answer sent nothing for longer than the idle timeout.
+    Idle,
+}
+
+fn timeout_message(kind: LlmTimeout, after: Duration) -> String {
+    match kind {
+        LlmTimeout::Connect => format!("no connection after {after:?} (connect timeout)"),
+        LlmTimeout::Deadline => format!("the completion did not end within {after:?} (deadline)"),
+        LlmTimeout::Idle => format!("the stream sent nothing for {after:?} (idle timeout)"),
+    }
 }
 
 /// Illegal operations on the proposal state machine.

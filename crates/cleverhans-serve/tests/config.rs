@@ -270,7 +270,7 @@ mod openai_provider {
 
         assert!(matches!(
             spec,
-            LlmSpec::OpenAi { ref model, ref base_url, api_key: None }
+            LlmSpec::OpenAi { ref model, ref base_url, api_key: None, timeout_secs: None, idle_timeout_secs: None }
                 if model == "qwen" && base_url == "http://localhost:8000/v1"
         ));
     }
@@ -322,6 +322,54 @@ mod openai_provider {
             matches!(err, ConfigError::MissingEnv(ref name, _) if name == "CFG_TEST_NO_SUCH_OPENAI_KEY"),
             "got {err}"
         );
+    }
+}
+
+mod llm_timeouts {
+    use cleverhans::llm::LlmSpec;
+
+    use super::{BASE, Config};
+
+    fn parse(llm: &str) -> Result<Config, super::ConfigError> {
+        Config::from_toml(&BASE.replace("provider = \"scripted\"\nscript = []", llm))
+    }
+
+    #[test]
+    fn timeouts_reach_the_provider_spec() {
+        let config = parse(
+            "provider = \"ollama\"\nmodel = \"qwen3\"\ntimeout_secs = 120\nidle_timeout_secs = 20",
+        )
+        .expect("parses");
+
+        let spec = config.llm.resolve().expect("resolves");
+
+        assert!(
+            matches!(
+                spec,
+                LlmSpec::Ollama { timeout_secs: Some(t), idle_timeout_secs: Some(i), .. }
+                    if t.get() == 120 && i.get() == 20
+            ),
+            "got {spec:?}"
+        );
+    }
+
+    #[test]
+    fn a_timeout_must_be_a_positive_whole_number() {
+        for bad in [
+            "timeout_secs = 0",
+            "idle_timeout_secs = -1",
+            "timeout_secs = 1.5",
+            "timeout_secs = \"30\"",
+        ] {
+            let result = parse(&format!(
+                "provider = \"openai\"\nmodel = \"m\"\nbase_url = \"http://localhost:8000/v1\"\n{bad}"
+            ));
+
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("`{bad}` was accepted"));
+            assert!(err.to_string().contains(bad), "got {err}");
+        }
     }
 }
 

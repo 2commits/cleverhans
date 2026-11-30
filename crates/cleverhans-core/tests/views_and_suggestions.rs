@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -15,7 +16,7 @@ use cleverhans_core::agent::{
 use cleverhans_core::envelope::{
     ClientEvent, Context, DryRunPreview, ServerEvent, SuggestionStatus,
 };
-use cleverhans_core::error::{HandlerError, LlmError};
+use cleverhans_core::error::{HandlerError, LlmError, LlmTimeout};
 use cleverhans_core::proposal::ProposalState;
 use cleverhans_core::registry::{
     ActionDef, BlockDef, ParamSource, ParamSpec, Registry, SuggestionDef, ValueType, ViewDef,
@@ -1175,6 +1176,54 @@ mod suggestions {
         let (status, _, _, note) = result_of(&events);
         assert_eq!(status, SuggestionStatus::Failed);
         assert!(note.is_some_and(|n| n.contains("connection reset")));
+    }
+
+    fn idle_timeout() -> LlmError {
+        LlmError::Timeout {
+            kind: LlmTimeout::Idle,
+            after: Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_timeout_without_a_proposal_is_failed() {
+        let llm = Arc::new(ChunkLlm::new(vec![vec![
+            Ok(CompletionChunk::TextDelta("Let me".to_owned())),
+            Err(idle_timeout()),
+        ]]));
+        let h = harness(llm, AgentConfig::default(), DenyList(vec![]));
+        let mut session = open(&h.agent, &[]).await;
+
+        let events = suggest(&h.agent, &mut session, "note.tidy.suggest").await;
+
+        let (status, _, _, note) = result_of(&events);
+        assert_eq!(status, SuggestionStatus::Failed);
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("idle timeout") && n.contains("30s")),
+            "got {note:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_timeout_in_a_chat_turn_is_an_llm_error() {
+        let llm = Arc::new(ChunkLlm::new(vec![vec![
+            Ok(CompletionChunk::TextDelta("Let me".to_owned())),
+            Err(idle_timeout()),
+        ]]));
+        let h = harness(llm, AgentConfig::default(), DenyList(vec![]));
+        let mut session = open(&h.agent, &[]).await;
+
+        let events = say(&h.agent, &mut session, "tidy my notes").await;
+
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ServerEvent::Error { code, message, recoverable: true }
+                    if code == "llm_error" && message.contains("idle timeout")
+            )),
+            "got {events:?}"
+        );
     }
 
     #[tokio::test]

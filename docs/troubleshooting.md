@@ -42,6 +42,18 @@
 - **Everything re-validates at confirm time** — authz and dry-run run twice
   (propose + confirm). Slow dry-runs are felt twice; keep them cheap.
 
+## LLM provider timeouts
+
+- **`error` `llm_error`, `llm provider timeout: …`** — the model server was
+  too slow. The message names the timeout and its length: `connect timeout`
+  (no connection, 10 s), `deadline` (the whole completion, default 60 s) or
+  `idle timeout` (no data in a streamed answer, default 30 s). A suggestion
+  ends `failed` with the same message. Raise the deadline or the idle
+  timeout with `<PROVIDER>_TIMEOUT_SECS` / `<PROVIDER>_IDLE_TIMEOUT_SECS`,
+  or `timeout_secs` / `idle_timeout_secs` in the `llm` spec or the serve
+  `[llm]` section. Behind a proxy that waits a fixed time, keep the deadline
+  below it.
+
 ## OpenAI-compatible servers (vLLM & co.)
 
 - **`400 … "auto" tool choice requires --enable-auto-tool-choice and

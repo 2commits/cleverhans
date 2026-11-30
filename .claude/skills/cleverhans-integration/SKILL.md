@@ -120,7 +120,7 @@ Validation order (propose and confirm time): existence → param fill + typechec
 
 ### 4. Pick an LLM provider
 
-`llm::from_env()` is the bootstrap every app was going to copy: `OLLAMA_MODEL` wins, else `OPENAI_BASE_URL` + `OPENAI_MODEL` (+ optional `OPENAI_API_KEY`; an OpenAI-compatible server such as vLLM — `OPENAI_API_KEY` alone never selects it), else `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_MODEL`), else a clear error naming the accepted vars.
+`llm::from_env()` is the bootstrap every app was going to copy: `OLLAMA_MODEL` wins, else `OPENAI_BASE_URL` + `OPENAI_MODEL` (+ optional `OPENAI_API_KEY`; an OpenAI-compatible server such as vLLM — `OPENAI_API_KEY` alone never selects it), else `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_MODEL`), else a clear error naming the accepted vars. The chosen provider also reads `<PROVIDER>_TIMEOUT_SECS` (deadline of a whole completion, default 60) and `<PROVIDER>_IDLE_TIMEOUT_SECS` (longest gap in a streamed answer, default 30); `LlmSpec`, the serve `[llm]` section and the Node/Python `llm` option take the same values as `timeout_secs` / `idle_timeout_secs`. A timeout that fires is an `LlmError::Timeout`: `llm_error` in a chat turn, `failed` for a suggestion.
 
 ```rust
 let llm = cleverhans::llm::from_env()?;
