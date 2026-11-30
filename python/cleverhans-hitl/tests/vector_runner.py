@@ -1,7 +1,9 @@
 """Python port of the conformance runner (spec/vectors/README.md).
 
 Seam scripts are realized as *Python* callables so the vectors exercise the
-PyO3 bridge itself, not just the Rust core underneath it.
+PyO3 bridge itself, not just the Rust core underneath it. The model is
+scripted here too, not in the binding, so the runner sees every request
+(`expect_llm`) and notices script exhaustion.
 """
 
 from __future__ import annotations
@@ -104,8 +106,19 @@ def _behavior_at(script: dict[str, Any], call: int) -> Any:
     return sequence[call] if call < len(sequence) else script["then"]
 
 
-def build_agent(fixture: dict[str, Any], vector: dict[str, Any]) -> tuple[cleverhans_agent.Agent, list[dict[str, Any]]]:
-    executions: list[dict[str, Any]] = []
+class Recorded:
+    """What a built agent records for the checks after the last step."""
+
+    def __init__(self) -> None:
+        self.executions: list[dict[str, Any]] = []
+        self.view_reads: list[dict[str, Any]] = []
+        self.llm_requests: list[dict[str, Any]] = []
+        self.llm_exhausted = False
+
+
+def build_agent(fixture: dict[str, Any], vector: dict[str, Any]) -> tuple[cleverhans_agent.Agent, Recorded]:
+    recorded = Recorded()
+    executions = recorded.executions
     handlers: dict[str, Any] = {}
     dry_runs: dict[str, Any] = {}
     slot_builders: dict[str, Any] = {}
@@ -157,6 +170,32 @@ def build_agent(fixture: dict[str, Any], vector: dict[str, Any]) -> tuple[clever
 
             slot_builders[action_id] = slots
 
+    # Every view of the registry has a script, and every script names a view.
+    views = fixture["registry"].get("views", [])
+    view_ids = {view["id"] for view in views}
+    for stray in fixture.get("views", {}):
+        assert stray in view_ids, (
+            f"fixture {fixture['name']} scripts {stray}, which is not a view of its registry"
+        )
+    view_readers: dict[str, Any] = {}
+    for view in views:
+        view_id = view["id"]
+        assert view_id in fixture.get("views", {}), (
+            f"fixture {fixture['name']} has no view script for {view_id}"
+        )
+        read_script = fixture["views"][view_id]["read"]
+        read_calls = {"n": 0}
+
+        async def reader(params, principal, *, _id=view_id, _script=read_script, _calls=read_calls):
+            recorded.view_reads.append({"view_id": _id, "params": params})
+            behavior = _behavior_at(_script, _calls["n"]) if "sequence" in _script else _script
+            _calls["n"] += 1
+            if "fail" in behavior:
+                raise cleverhans_agent.Rejected(behavior["fail"])
+            return behavior["return"]
+
+        view_readers[view_id] = reader
+
     authz_script = vector.get("authz", {"default": "allow"})
     authz_calls = {"n": 0}
 
@@ -167,15 +206,78 @@ def build_agent(fixture: dict[str, Any], vector: dict[str, Any]) -> tuple[clever
             return None
         return behavior["deny"]
 
+    # The scripted model: one item list per invocation, in order. Exhaustion
+    # fails the call and is reported by the runner, not taken as a decline.
+    turns = list(vector.get("llm", []))
+
+    def llm(request):
+        recorded.llm_requests.append(request)
+        if not turns:
+            recorded.llm_exhausted = True
+            raise RuntimeError("scripted llm exhausted (scripting error)")
+        return turns.pop(0)
+
     agent = cleverhans_agent.Agent(
         registry=fixture["registry"],
         handlers=handlers,
         dry_runs=dry_runs,
         slot_builders=slot_builders,
+        view_readers=view_readers,
         authorize=authorize,
-        llm={"provider": "scripted", "script": vector.get("llm", [])},
+        llm=llm,
     )
-    return agent, executions
+    return agent, recorded
+
+
+def _check_llm_request(want: dict[str, Any], request: dict[str, Any], at: str) -> None:
+    """`expect_llm` for one request (README "Agent/binding vectors")."""
+    messages = request["messages"]
+    if "tools" in want:
+        offered = sorted(tool["name"] for tool in request["tools"])
+        assert sorted(want["tools"]) == offered, (
+            f"{at}: tools: expected {sorted(want['tools'])}, offered {offered}"
+        )
+
+    def in_role(needle: str, system: bool) -> bool:
+        return any(
+            (message["role"] == "system") == system and needle in message["content"]
+            for message in messages
+        )
+
+    for needle in want.get("shown", []):
+        assert in_role(needle, False), f"{at}: shown: `{needle}` is in no non-system message"
+        assert not in_role(needle, True), f"{at}: shown: `{needle}` is in a system message"
+    for needle in want.get("not_shown", []):
+        assert not in_role(needle, False) and not in_role(needle, True), (
+            f"{at}: not_shown: `{needle}` was shown to the model"
+        )
+
+
+def check_seams(vector: dict[str, Any], recorded: Recorded) -> None:
+    """The checks after the last step: the model script, `expect_llm`,
+    `view_reads` and `executions`."""
+    assert not recorded.llm_exhausted, (
+        f"llm script exhausted: the implementation made {len(recorded.llm_requests)} "
+        "model call(s), the script has fewer turns"
+    )
+    expect_llm = vector.get("expect_llm")
+    if expect_llm is not None:
+        assert len(expect_llm) == len(recorded.llm_requests), (
+            f"expect_llm: expected {len(expect_llm)} model invocation(s), "
+            f"got {len(recorded.llm_requests)}"
+        )
+        for index, (want, request) in enumerate(zip(expect_llm, recorded.llm_requests)):
+            _check_llm_request(want, request, f"expect_llm[{index}]")
+    view_reads = vector.get("view_reads")
+    if view_reads is not None:
+        assert recorded.view_reads == view_reads, (
+            f"view_reads diverge: expected {view_reads!r}, got {recorded.view_reads!r}"
+        )
+    executions = vector.get("executions")
+    if executions is not None:
+        assert recorded.executions == executions, (
+            f"executions diverge: expected {executions!r}, got {recorded.executions!r}"
+        )
 
 
 # --- the runner -----------------------------------------------------------
@@ -197,7 +299,7 @@ def normalize(events: list[dict[str, Any]], vector: dict[str, Any]) -> list[dict
 
 
 async def run_vector(fixture: dict[str, Any], vector: dict[str, Any]) -> None:
-    agent, executions = build_agent(fixture, vector)
+    agent, recorded = build_agent(fixture, vector)
     session = agent.session({"vector": vector["name"]})
     bindings: dict[str, Any] = {}
 
@@ -226,7 +328,4 @@ async def run_vector(fixture: dict[str, Any], vector: dict[str, Any]) -> None:
         )
         match_events(vector["expect"], normalize(actual, vector), bindings)
 
-    if "executions" in vector and vector["executions"] is not None:
-        assert executions == vector["executions"], (
-            f"executions diverge: expected {vector['executions']!r}, got {executions!r}"
-        )
+    check_seams(vector, recorded)

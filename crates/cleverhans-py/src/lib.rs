@@ -27,7 +27,7 @@ use cleverhans_core::registry::ParamSpec;
 use cleverhans_core::schema::RegistrySchema;
 use cleverhans_core::seams::{
     ActionHandler, AuthzDecision, AuthzResolver, CompletionItem, CompletionRequest,
-    ContextParamResolver, DryRunHandler, LlmProvider, SlotBuilder,
+    ContextParamResolver, DryRunHandler, LlmProvider, SlotBuilder, ViewReader,
 };
 use cleverhans_ffi::{
     FfiPrincipal, FrameOutcome, LlmSpec, SUBPROTOCOL, SessionEnd, assemble_registry, build_llm,
@@ -136,6 +136,23 @@ impl DryRunHandler<FfiPrincipal> for PyDryRun {
         let value = from_py_json(&out).map_err(|err| HandlerError::Internal(err.to_string()))?;
         serde_json::from_value(value)
             .map_err(|err| HandlerError::Internal(format!("dry_run returned a bad preview: {err}")))
+    }
+}
+
+/// A view reader (spec §9.9): `(params, principal) -> data`, sync or async.
+/// It is called exactly as an action handler, so it wraps [`PyHandler`].
+/// Any exception, `Rejected` or other, is a reader failure: the view is not
+/// shown for this turn and nothing of the error reaches the model.
+struct PyReader(PyHandler);
+
+#[async_trait::async_trait]
+impl ViewReader<FfiPrincipal> for PyReader {
+    async fn read(
+        &self,
+        params: &JsonMap,
+        principal: &FfiPrincipal,
+    ) -> Result<serde_json::Value, HandlerError> {
+        self.0.execute(params, principal).await
     }
 }
 
@@ -296,7 +313,8 @@ impl PyAgent {
     #[new]
     #[pyo3(signature = (registry_json, handlers, rejected_class, dry_runs=None,
                         slot_builders=None, authorize=None, llm_spec_json=None,
-                        llm_callable=None, resolve_context_param=None, config_json=None))]
+                        llm_callable=None, resolve_context_param=None, config_json=None,
+                        view_readers=None))]
     #[allow(clippy::too_many_arguments)] // ergonomic keyword surface, normalized by the wrapper
     fn new(
         registry_json: &str,
@@ -309,6 +327,7 @@ impl PyAgent {
         llm_callable: Option<Py<PyAny>>,
         resolve_context_param: Option<Py<PyAny>>,
         config_json: Option<&str>,
+        view_readers: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let schema = RegistrySchema::from_json(registry_json).map_err(value_err)?;
         let rejected_class = Arc::new(rejected_class);
@@ -340,6 +359,17 @@ impl PyAgent {
                 .into_iter()
                 .map(|(id, callable)| (id, Arc::new(PySlots(callable)) as _))
                 .collect();
+        let view_readers: HashMap<String, Arc<dyn ViewReader<FfiPrincipal>>> =
+            collect_callables(view_readers)?
+                .into_iter()
+                .map(|(id, callable)| {
+                    let reader = PyReader(PyHandler {
+                        callable,
+                        rejected_class: Arc::clone(&rejected_class),
+                    });
+                    (id, Arc::new(reader) as _)
+                })
+                .collect();
 
         let context_resolver: Arc<dyn ContextParamResolver> = match resolve_context_param {
             // The callback covers params the mapping doesn't, so the
@@ -369,8 +399,8 @@ impl PyAgent {
             None => AgentConfig::default(),
         };
 
-        let registry =
-            assemble_registry(schema, handlers, dry_runs, slot_builders).map_err(value_err)?;
+        let registry = assemble_registry(schema, handlers, dry_runs, slot_builders, view_readers)
+            .map_err(value_err)?;
         Ok(Self {
             inner: Arc::new(Agent::with_config(
                 Arc::new(registry),

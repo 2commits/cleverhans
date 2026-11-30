@@ -24,7 +24,7 @@ use cleverhans_core::error::{HandlerError, LlmError};
 use cleverhans_core::schema::RegistrySchema;
 use cleverhans_core::seams::{
     ActionHandler, AuthzDecision, AuthzResolver, CompletionItem, CompletionRequest, DryRunHandler,
-    LlmProvider,
+    LlmProvider, ViewReader,
 };
 use cleverhans_ffi::{
     DeclarativeSlots, FfiPrincipal, FrameOutcome, FramePump, LlmSpec, SessionEnd,
@@ -121,6 +121,23 @@ impl DryRunHandler<FfiPrincipal> for JsDryRun {
         let value = call_host(&self.0, Value::Object(params.clone()), principal.clone()).await?;
         serde_json::from_value(value)
             .map_err(|err| HandlerError::Internal(format!("dryRun returned a bad preview: {err}")))
+    }
+}
+
+/// A view reader (spec §9.9): `(params, principal)` resolving to the view's
+/// data. Any failure, a `Rejected` or another throw, is a reader failure:
+/// the view is not shown for this turn and nothing of the error reaches
+/// the model.
+struct JsReader(HostFn);
+
+#[async_trait::async_trait]
+impl ViewReader<FfiPrincipal> for JsReader {
+    async fn read(
+        &self,
+        params: &JsonMap,
+        principal: &FfiPrincipal,
+    ) -> std::result::Result<Value, HandlerError> {
+        call_host(&self.0, Value::Object(params.clone()), principal.clone()).await
     }
 }
 
@@ -234,6 +251,7 @@ impl Agent {
         llm_spec_json: Option<String>,
         llm_callable: Option<HostFn>,
         config_json: Option<String>,
+        view_readers: Option<HashMap<String, HostFn>>,
     ) -> Result<Self> {
         let schema = RegistrySchema::from_json(&registry_json).map_err(invalid)?;
 
@@ -252,6 +270,16 @@ impl Agent {
                 (
                     id,
                     Arc::new(JsDryRun(callable)) as Arc<dyn DryRunHandler<FfiPrincipal>>,
+                )
+            })
+            .collect();
+        let view_readers = view_readers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, callable)| {
+                (
+                    id,
+                    Arc::new(JsReader(callable)) as Arc<dyn ViewReader<FfiPrincipal>>,
                 )
             })
             .collect();
@@ -287,8 +315,8 @@ impl Agent {
         let context_resolver = schema
             .context_resolver()
             .map_err(|err| invalid(err.to_string()))?;
-        let registry =
-            assemble_registry(schema, handlers, dry_runs, slot_builders).map_err(invalid)?;
+        let registry = assemble_registry(schema, handlers, dry_runs, slot_builders, view_readers)
+            .map_err(invalid)?;
         Ok(Self {
             inner: Arc::new(CoreAgent::with_config(
                 Arc::new(registry),

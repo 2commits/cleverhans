@@ -64,6 +64,14 @@ Raise `cleverhans_agent.Rejected("reason")` from a handler or dry-run to decline
 a business rule (the proposal reports `failed` with your reason); any other
 exception maps to an internal error.
 
+A registry that declares views (spec §4.4) needs one reader per view, by
+view ID: `view_readers={"doc.open": read_open_doc}`, where `read_open_doc(params,
+principal)` returns the data, sync or `async def`. It is your own read path,
+under the user's permissions. A reader that raises is a failed read: the view
+is not shown, and nothing of the error reaches the model. See
+[Views and suggestion points](views-and-suggestions.md). This binding has no
+mandate seam (§9.8); `authorize` alone decides.
+
 Runnable references in
 [`python/examples/`](../python/examples): `fastapi_ws.py` (this recipe) and
 `demo.py` (a no-network scripted flow — good first run).

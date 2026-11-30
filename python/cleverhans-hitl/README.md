@@ -13,6 +13,7 @@ agent = cleverhans_agent.Agent(
     registry="registry.json",             # path, JSON string, or dict
     handlers={"doc.publish": publish},    # async (params, principal)
     dry_runs={"doc.publish": publish_dry_run},
+    view_readers={"doc.open": read_open_doc},  # one per view, if any
     authorize=authorize,                  # None/True allow, str deny
     llm={"provider": "anthropic", "api_key": "..."},
 )
@@ -31,7 +32,15 @@ shows both.
 
 The validation pipeline, state machine, and agent loop run in the shared Rust
 core (`cleverhans-core`); this package is a thin asyncio-native binding over
-it. Handlers and the LLM callable may be sync or `async def`.
+it. Handlers, view readers and the LLM callable may be sync or `async def`.
+
+`view_readers` holds one reader per view ID: `(params, principal) -> data`,
+the app's own read path under the user's permissions. A view without a
+reader, or a reader for an ID that is not a view, fails construction. A
+reader that raises, `Rejected` included, is a failed read: the view is not
+shown and nothing of the error reaches the model. This binding has no
+mandate seam (spec §9.8): view reads and proposals run under `authorize`
+alone.
 
 See the repository for the protocol spec, conformance vectors, and
 integration guides.

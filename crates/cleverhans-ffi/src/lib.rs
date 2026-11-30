@@ -10,8 +10,8 @@
 //!   behavior), with [`SUBPROTOCOL`] and [`CLOSE_POLICY_VIOLATION`] for hosts
 //!   that run their own WebSocket server
 //! - [`LlmSpec`]/[`build_llm`] — declarative provider selection
-//! - [`assemble_registry`] — schema + host handler maps, with coverage
-//!   errors that name the missing callback
+//! - [`assemble_registry`] — schema + host handler and view-reader maps,
+//!   with coverage errors that name the missing callback
 //! - [`parse_agent_config`] — the host-facing config document
 //! - [`LlmItem`]/[`DeclarativeSlots`] — neutral encodings shared with the
 //!   conformance fixtures (re-exported from `cleverhans-conformance`)
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use cleverhans_core::agent::AgentConfig;
 use cleverhans_core::registry::{Registry, RegistryBuilder};
 use cleverhans_core::schema::{RegistrySchema, SchemaError};
-use cleverhans_core::seams::{ActionHandler, DryRunHandler, LlmProvider, SlotBuilder};
+use cleverhans_core::seams::{ActionHandler, DryRunHandler, LlmProvider, SlotBuilder, ViewReader};
 
 pub use cleverhans::llm::LlmSpec;
 pub use cleverhans_conformance::fixture::{DeclarativeSlots, LlmItem, ScriptedLlm, SlotScript};
@@ -120,27 +120,20 @@ pub fn generate_types(schema_json: &str, target: &str) -> Result<String, String>
 /// callbacks, validating coverage with errors that name the offending
 /// callback before the builder's own invariants run.
 ///
-/// Suggestion points (spec §4.5) are supported. Views (spec §4.4) are not
-/// yet: the bindings have no reader callback, so a document that declares
-/// a view is refused rather than built without readers.
+/// Every view the document declares (spec §4.4) needs a reader in
+/// `view_readers`, keyed by view ID (spec §9.9), and every reader needs a
+/// declared view.
 ///
 /// # Errors
 ///
-/// [`FfiError::Registry`] naming the offending action or map key, or the
-/// first declared view.
+/// [`FfiError::Registry`] naming the offending action, view or map key.
 pub fn assemble_registry(
     schema: RegistrySchema,
     mut handlers: HashMap<String, Arc<dyn ActionHandler<FfiPrincipal>>>,
     mut dry_runs: HashMap<String, Arc<dyn DryRunHandler<FfiPrincipal>>>,
     mut slot_builders: HashMap<String, Arc<dyn SlotBuilder>>,
+    mut view_readers: HashMap<String, Arc<dyn ViewReader<FfiPrincipal>>>,
 ) -> Result<Registry<FfiPrincipal>, FfiError> {
-    if let Some(view) = schema.views.first() {
-        return Err(FfiError::Registry(format!(
-            "the registry declares view `{}`, but view readers are not available \
-             in this binding yet; remove the views from the document",
-            view.id
-        )));
-    }
     let mut builder = RegistryBuilder::from_schema(schema.clone());
     for def in &schema.actions {
         let handler = handlers.remove(&def.id).ok_or_else(|| {
@@ -167,6 +160,12 @@ pub fn assemble_registry(
             slot_builders.remove(&def.id),
         );
     }
+    for def in &schema.views {
+        let reader = view_readers.remove(&def.id).ok_or_else(|| {
+            FfiError::Registry(format!("no view reader registered for view `{}`", def.id))
+        })?;
+        builder = builder.attach_reader(def.id.clone(), reader);
+    }
     for (maps, name) in [
         (handlers.keys().next(), "handlers"),
         (dry_runs.keys().next(), "dry_runs"),
@@ -177,6 +176,11 @@ pub fn assemble_registry(
                 "{name} entry `{unknown}` matches no action in the registry document"
             )));
         }
+    }
+    if let Some(unknown) = view_readers.keys().next() {
+        return Err(FfiError::Registry(format!(
+            "view_readers entry `{unknown}` matches no view in the registry document"
+        )));
     }
     builder
         .build()
@@ -269,6 +273,7 @@ mod tests {
                 "record.touch".to_owned(),
                 Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
             )]),
+            HashMap::new(),
             HashMap::new(),
         )
         .expect("registry assembles");
@@ -374,10 +379,15 @@ mod tests {
 
     #[test]
     fn assemble_registry_names_missing_callbacks() {
-        let missing_handler =
-            assemble_registry(schema(), HashMap::new(), HashMap::new(), HashMap::new())
-                .err()
-                .expect("missing handler must fail");
+        let missing_handler = assemble_registry(
+            schema(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .err()
+        .expect("missing handler must fail");
         assert!(
             missing_handler.to_string().contains("record.touch"),
             "got {missing_handler}"
@@ -391,6 +401,7 @@ mod tests {
             )]),
             HashMap::new(),
             HashMap::new(),
+            HashMap::new(),
         )
         .err()
         .expect("missing dry_run must fail");
@@ -400,19 +411,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_registry_that_declares_views_is_refused() {
+    fn views_schema() -> RegistrySchema {
         let mut document: serde_json::Value =
             serde_json::from_str(&schema_json(true)).expect("valid JSON");
         document["views"] = json!([{
             "id": "record.summary",
             "description": "The selected record",
+            "params": [{"name": "recordId", "type": "string",
+                        "source": "context", "required": true}],
             "authz_key": "record.read"
         }]);
-        let schema = RegistrySchema::from_json(&document.to_string()).expect("valid schema");
+        RegistrySchema::from_json(&document.to_string()).expect("valid schema")
+    }
 
-        let error = assemble_registry(
-            schema,
+    type Handlers = HashMap<String, Arc<dyn ActionHandler<FfiPrincipal>>>;
+    type DryRuns = HashMap<String, Arc<dyn DryRunHandler<FfiPrincipal>>>;
+
+    fn touch_handlers() -> (Handlers, DryRuns) {
+        (
             HashMap::from([(
                 "record.touch".to_owned(),
                 Arc::new(Ok200) as Arc<dyn ActionHandler<FfiPrincipal>>,
@@ -421,15 +437,146 @@ mod tests {
                 "record.touch".to_owned(),
                 Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
             )]),
+        )
+    }
+
+    /// Reads the record as the principal and records the params it got.
+    struct SummaryReader(std::sync::Mutex<Vec<JsonMap>>);
+
+    #[async_trait::async_trait]
+    impl ViewReader<FfiPrincipal> for SummaryReader {
+        async fn read(
+            &self,
+            params: &JsonMap,
+            principal: &FfiPrincipal,
+        ) -> Result<serde_json::Value, HandlerError> {
+            self.0.lock().expect("read log").push(params.clone());
+            Ok(json!({"title": "Quarterly plan", "reader": principal["user_id"]}))
+        }
+    }
+
+    /// A model that records what it was shown and answers in prose.
+    struct RecordingLlm(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingLlm {
+        async fn complete(
+            &self,
+            request: cleverhans_core::seams::CompletionRequest,
+        ) -> Result<Vec<cleverhans_core::seams::CompletionItem>, cleverhans_core::error::LlmError>
+        {
+            self.0
+                .lock()
+                .expect("request log")
+                .push(serde_json::to_string(&request).expect("request JSON"));
+            Ok(vec![cleverhans_core::seams::CompletionItem::Text(
+                "It is the quarterly plan.".to_owned(),
+            )])
+        }
+    }
+
+    #[test]
+    fn a_view_without_a_reader_is_named() {
+        let (handlers, dry_runs) = touch_handlers();
+
+        let error = assemble_registry(
+            views_schema(),
+            handlers,
+            dry_runs,
+            HashMap::new(),
             HashMap::new(),
         )
         .err()
-        .expect("views must be refused");
+        .expect("a view without a reader must fail");
 
         let message = error.to_string();
         assert!(
-            message.contains("record.summary") && message.contains("not available in this binding"),
+            message.contains("record.summary") && message.contains("no view reader"),
             "got {message}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_matches_no_view_is_named() {
+        let (handlers, dry_runs) = touch_handlers();
+
+        let error = assemble_registry(
+            schema(),
+            handlers,
+            dry_runs,
+            HashMap::new(),
+            HashMap::from([(
+                "record.history".to_owned(),
+                Arc::new(SummaryReader(std::sync::Mutex::default()))
+                    as Arc<dyn ViewReader<FfiPrincipal>>,
+            )]),
+        )
+        .err()
+        .expect("a reader without a view must fail");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("view_readers entry `record.history`")
+                && message.contains("matches no view"),
+            "got {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_is_read_as_the_principal_and_shown_to_the_model() {
+        let (handlers, dry_runs) = touch_handlers();
+        let reader = Arc::new(SummaryReader(std::sync::Mutex::default()));
+        let registry = assemble_registry(
+            views_schema(),
+            handlers,
+            dry_runs,
+            HashMap::new(),
+            HashMap::from([(
+                "record.summary".to_owned(),
+                Arc::clone(&reader) as Arc<dyn ViewReader<FfiPrincipal>>,
+            )]),
+        )
+        .expect("registry assembles");
+        let llm = Arc::new(RecordingLlm(std::sync::Mutex::default()));
+        let agent = Agent::new(
+            Arc::new(registry),
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            Arc::new(AllowAll),
+            Arc::new(
+                views_schema()
+                    .context_resolver()
+                    .expect("mapped context params"),
+            ),
+        );
+        let mut pump = FramePump::new(json!({"user_id": "alex"}));
+        let mut out = Vec::new();
+        for frame in [
+            json!({"type": "init", "spec_version": "0.1",
+                   "context": {"route": "/records/r-1", "selected_record_id": "r-1",
+                               "views": ["record.summary"]}}),
+            json!({"type": "user_message", "text": "what is this?", "client_msg_id": "c-1"}),
+        ] {
+            pump.handle_frame(&agent, &frame.to_string(), &mut |json: String| {
+                out.push(serde_json::from_str::<serde_json::Value>(&json).expect("JSON"));
+                true
+            })
+            .await;
+        }
+
+        assert_eq!(
+            *reader.0.lock().expect("read log"),
+            vec![cleverhans_core::slots! { "recordId": "r-1" }]
+        );
+        let requests = llm.0.lock().expect("request log").clone();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("Quarterly plan") && requests[0].contains("alex"),
+            "the model was not shown the view data: {}",
+            requests[0]
+        );
+        assert_eq!(
+            out.last().expect("an answer")["text"],
+            "It is the quarterly plan."
         );
     }
 
@@ -453,6 +600,7 @@ mod tests {
                 "record.touch".to_owned(),
                 Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
             )]),
+            HashMap::new(),
             HashMap::new(),
         )
         .expect("registry assembles");
@@ -516,6 +664,7 @@ mod tests {
                 "record.touch".to_owned(),
                 Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
             )]),
+            HashMap::new(),
             HashMap::new(),
         )
         .err()

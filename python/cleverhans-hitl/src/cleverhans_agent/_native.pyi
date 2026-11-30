@@ -37,5 +37,6 @@ class PyAgent:
         llm_callable: Callable[..., Any] | None = None,
         resolve_context_param: Callable[..., Any] | None = None,
         config_json: str | None = None,
+        view_readers: Mapping[str, Callable[..., Any]] | None = None,
     ) -> None: ...
     def session(self, principal: Mapping[str, Any]) -> PySession: ...
