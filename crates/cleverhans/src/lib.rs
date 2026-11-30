@@ -101,4 +101,7 @@ pub mod prelude {
 
     #[cfg(any(feature = "anthropic", feature = "ollama", feature = "openai"))]
     pub use crate::llm::from_env;
+
+    #[cfg(any(feature = "anthropic", feature = "ollama", feature = "openai"))]
+    pub use cleverhans_core::timeouts::LlmTimeouts;
 }

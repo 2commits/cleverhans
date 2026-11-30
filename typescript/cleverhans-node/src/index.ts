@@ -66,11 +66,22 @@ export type SlotTable = Record<
   { const: Json } | { param: string } | { preview: "summary" }
 >;
 
+/**
+ * Timeouts of a built-in HTTP provider, in whole seconds. A value that is
+ * not a positive integer fails construction.
+ */
+export interface LlmTimeoutOptions {
+  /** Deadline of a whole completion, request to end of answer. Default 60. */
+  timeout_secs?: number;
+  /** Longest wait for the next piece of a streamed answer. Default 30. */
+  idle_timeout_secs?: number;
+}
+
 /** Built-in provider spec, or a custom completion callback. */
 export type LlmOption =
-  | { provider: "anthropic"; api_key: string; model?: string }
-  | { provider: "ollama"; model: string; base_url?: string }
-  | { provider: "openai"; model: string; base_url: string; api_key?: string }
+  | ({ provider: "anthropic"; api_key: string; model?: string } & LlmTimeoutOptions)
+  | ({ provider: "ollama"; model: string; base_url?: string } & LlmTimeoutOptions)
+  | ({ provider: "openai"; model: string; base_url: string; api_key?: string } & LlmTimeoutOptions)
   | { provider: "scripted"; script: unknown[][] }
   | ((request: JsonObject) => unknown | Promise<unknown>);
 

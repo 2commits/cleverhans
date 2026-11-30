@@ -18,6 +18,10 @@
 //!
 //! Tool names use the same `.` → `__` mangling as the Anthropic and Ollama
 //! providers so registries behave identically across providers.
+//!
+//! Timeouts: [`OpenAiConfig::timeouts`] bounds the connection, the whole
+//! completion and every wait for the next piece of a streamed answer
+//! ([`LlmTimeouts`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,6 +36,7 @@ use cleverhans_core::error::LlmError;
 use cleverhans_core::seams::{
     ChatRole, CompletionChunk, CompletionItem, CompletionRequest, CompletionStream, LlmProvider,
 };
+pub use cleverhans_core::timeouts::LlmTimeouts;
 
 /// Configuration for [`OpenAiProvider`].
 #[derive(Clone)]
@@ -45,6 +50,9 @@ pub struct OpenAiConfig {
     pub base_url: String,
     /// Sent as `Authorization: Bearer <key>` when set; no header otherwise.
     pub api_key: Option<String>,
+    /// Connect timeout, deadline of a whole completion and idle timeout of
+    /// a streamed answer. Defaults: 10 s, 60 s, 30 s.
+    pub timeouts: LlmTimeouts,
 }
 
 impl OpenAiConfig {
@@ -55,6 +63,7 @@ impl OpenAiConfig {
             model,
             base_url,
             api_key: None,
+            timeouts: LlmTimeouts::default(),
         }
     }
 }
@@ -66,6 +75,7 @@ impl fmt::Debug for OpenAiConfig {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeouts", &self.timeouts)
             .finish()
     }
 }
@@ -78,7 +88,7 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     /// Builds a provider with its own HTTP client, which follows no
-    /// redirects.
+    /// redirects and applies the connect timeout.
     ///
     /// # Panics
     ///
@@ -88,6 +98,7 @@ impl OpenAiProvider {
     pub fn new(config: OpenAiConfig) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(config.timeouts.connect)
             .build()
             .expect("TLS backend initializes");
         Self { config, http }
@@ -108,7 +119,17 @@ impl OpenAiProvider {
         self.http
             .execute(self.request(body)?)
             .await
-            .map_err(|err| LlmError::Provider(err.to_string()))
+            .map_err(|err| send_error(&err, &self.config.timeouts))
+    }
+}
+
+/// A failed send: a connect timeout is an [`LlmError::Timeout`], anything
+/// else a provider error.
+fn send_error(err: &reqwest::Error, timeouts: &LlmTimeouts) -> LlmError {
+    if err.is_connect() && err.is_timeout() {
+        timeouts.connect_error()
+    } else {
+        LlmError::Provider(err.to_string())
     }
 }
 
@@ -544,12 +565,18 @@ impl SseDecoder {
 impl LlmProvider for OpenAiProvider {
     async fn complete(&self, request: CompletionRequest) -> Result<Vec<CompletionItem>, LlmError> {
         let body = build_body(&self.config, &request, false);
-        let response = self.send(&body).await?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
+        let clock = self.config.timeouts.start();
+        let (status, text) = clock
+            .within(async {
+                let response = self.send(&body).await?;
+                let status = response.status();
+                let text = response
+                    .text()
+                    .await
+                    .map_err(|err| LlmError::Provider(err.to_string()))?;
+                Ok::<_, LlmError>((status, text))
+            })
+            .await??;
         if !status.is_success() {
             return Err(status_error(status, &text));
         }
@@ -560,24 +587,33 @@ impl LlmProvider for OpenAiProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionStream, LlmError> {
-        use futures_util::StreamExt;
-
         let body = build_body(&self.config, &request, true);
-        let response = self.send(&body).await?;
+        let clock = self.config.timeouts.start();
+        let response = clock.within(self.send(&body)).await??;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = clock
+                .within(response.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(status_error(status, &text));
         }
 
         let mut bytes = response.bytes_stream();
         let stream = async_stream::stream! {
             let mut decoder = SseDecoder::default();
-            while let Some(frame) = bytes.next().await {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(err) => {
+            loop {
+                let frame = match clock.next(&mut bytes).await {
+                    Ok(Some(Ok(frame))) => frame,
+                    Ok(None) => break,
+                    Ok(Some(Err(err))) => {
                         yield Err(LlmError::Provider(err.to_string()));
+                        return;
+                    }
+                    Err(err) => {
+                        yield Err(err);
                         return;
                     }
                 };
@@ -786,7 +822,9 @@ mod tests {
         fn vllm_without_tool_parsing_gets_a_hint_and_keeps_the_body() {
             let body = r#"{"error":{"message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set","type":"BadRequestError","param":null,"code":400}}"#;
 
-            let LlmError::Provider(message) = status_error(StatusCode::BAD_REQUEST, body);
+            let LlmError::Provider(message) = status_error(StatusCode::BAD_REQUEST, body) else {
+                panic!("a provider error");
+            };
 
             assert!(message.contains(body), "got {message}");
             assert!(message.contains("hint"), "got {message}");
@@ -795,7 +833,10 @@ mod tests {
         #[test]
         fn other_errors_carry_status_and_body_without_a_hint() {
             let LlmError::Provider(message) =
-                status_error(StatusCode::BAD_REQUEST, r#"{"error":"bad model"}"#);
+                status_error(StatusCode::BAD_REQUEST, r#"{"error":"bad model"}"#)
+            else {
+                panic!("a provider error");
+            };
 
             assert!(message.contains("400"), "got {message}");
             assert!(message.contains("bad model"), "got {message}");

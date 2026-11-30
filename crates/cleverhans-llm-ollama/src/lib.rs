@@ -10,6 +10,10 @@
 //!
 //! Tool names use the same `.` → `__` mangling as the Anthropic provider so
 //! registries behave identically across providers.
+//!
+//! Timeouts: [`OllamaConfig::timeouts`] bounds the connection, the whole
+//! completion and every wait for the next piece of a streamed answer
+//! ([`LlmTimeouts`]).
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -20,6 +24,7 @@ use cleverhans_core::error::LlmError;
 use cleverhans_core::seams::{
     ChatRole, CompletionChunk, CompletionItem, CompletionRequest, CompletionStream, LlmProvider,
 };
+pub use cleverhans_core::timeouts::LlmTimeouts;
 
 /// Configuration for [`OllamaProvider`].
 #[derive(Debug, Clone)]
@@ -29,6 +34,9 @@ pub struct OllamaConfig {
     pub model: String,
     /// Daemon origin.
     pub base_url: String,
+    /// Connect timeout, deadline of a whole completion and idle timeout of
+    /// a streamed answer. Defaults: 10 s, 60 s, 30 s.
+    pub timeouts: LlmTimeouts,
 }
 
 impl OllamaConfig {
@@ -38,6 +46,7 @@ impl OllamaConfig {
         Self {
             model,
             base_url: "http://localhost:11434".to_owned(),
+            timeouts: LlmTimeouts::default(),
         }
     }
 }
@@ -50,13 +59,39 @@ pub struct OllamaProvider {
 }
 
 impl OllamaProvider {
-    /// Builds a provider with its own HTTP client.
+    /// Builds a provider with its own HTTP client, which applies the
+    /// connect timeout.
+    ///
+    /// # Panics
+    ///
+    /// When the HTTP client cannot be initialized — the same condition
+    /// under which `reqwest::Client::new` panics.
     #[must_use]
     pub fn new(config: OllamaConfig) -> Self {
-        Self {
-            config,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(config.timeouts.connect)
+            .build()
+            .expect("HTTP client initializes");
+        Self { config, http }
+    }
+
+    async fn send(&self, body: &Value) -> Result<reqwest::Response, LlmError> {
+        self.http
+            .post(format!("{}/api/chat", self.config.base_url))
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| send_error(&err, &self.config.timeouts))
+    }
+}
+
+/// A failed send: a connect timeout is an [`LlmError::Timeout`], anything
+/// else a provider error.
+fn send_error(err: &reqwest::Error, timeouts: &LlmTimeouts) -> LlmError {
+    if err.is_connect() && err.is_timeout() {
+        timeouts.connect_error()
+    } else {
+        LlmError::Provider(err.to_string())
     }
 }
 
@@ -196,22 +231,61 @@ impl NdjsonAccumulator {
     }
 }
 
+type ChunkResults = Vec<Result<CompletionChunk, LlmError>>;
+
+/// Splits network frames into NDJSON lines and feeds them to the
+/// accumulator. Bytes are buffered and only complete lines are decoded, so a
+/// multi-byte character split across two frames survives (`\n` never occurs
+/// inside a UTF-8 sequence). Blank lines are skipped. After an error the
+/// decoder ignores the rest of the stream.
+#[derive(Default)]
+struct NdjsonDecoder {
+    buffer: Vec<u8>,
+    accumulator: NdjsonAccumulator,
+    failed: bool,
+}
+
+impl NdjsonDecoder {
+    fn on_frame(&mut self, frame: &[u8]) -> ChunkResults {
+        let mut out = Vec::new();
+        self.buffer.extend_from_slice(frame);
+        while !self.failed {
+            let Some(newline) = self.buffer.iter().position(|&byte| byte == b'\n') else {
+                break;
+            };
+            let raw: Vec<u8> = self.buffer.drain(..=newline).collect();
+            let line = String::from_utf8_lossy(&raw);
+            if line.trim().is_empty() {
+                continue;
+            }
+            match self.accumulator.on_line(line.trim()) {
+                Ok(chunks) => out.extend(chunks.into_iter().map(Ok)),
+                Err(err) => {
+                    out.push(Err(err));
+                    self.failed = true;
+                }
+            }
+        }
+        out
+    }
+}
+
 #[async_trait]
 impl LlmProvider for OllamaProvider {
     async fn complete(&self, request: CompletionRequest) -> Result<Vec<CompletionItem>, LlmError> {
         let body = build_body(&self.config, &request, false);
-        let response = self
-            .http
-            .post(format!("{}/api/chat", self.config.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
+        let clock = self.config.timeouts.start();
+        let (status, text) = clock
+            .within(async {
+                let response = self.send(&body).await?;
+                let status = response.status();
+                let text = response
+                    .text()
+                    .await
+                    .map_err(|err| LlmError::Provider(err.to_string()))?;
+                Ok::<_, LlmError>((status, text))
+            })
+            .await??;
         if !status.is_success() {
             return Err(LlmError::Provider(format!(
                 "ollama returned {status}: {text}"
@@ -229,19 +303,17 @@ impl LlmProvider for OllamaProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionStream, LlmError> {
-        use futures_util::StreamExt;
-
         let body = build_body(&self.config, &request, true);
-        let response = self
-            .http
-            .post(format!("{}/api/chat", self.config.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
+        let clock = self.config.timeouts.start();
+        let response = clock.within(self.send(&body)).await??;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = clock
+                .within(response.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(LlmError::Provider(format!(
                 "ollama returned {status}: {text}"
             )));
@@ -249,32 +321,25 @@ impl LlmProvider for OllamaProvider {
 
         let mut bytes = response.bytes_stream();
         let stream = async_stream::stream! {
-            let mut accumulator = NdjsonAccumulator::default();
-            let mut buffer = String::new();
-            while let Some(frame) = bytes.next().await {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(err) => {
+            let mut decoder = NdjsonDecoder::default();
+            loop {
+                let frame = match clock.next(&mut bytes).await {
+                    Ok(Some(Ok(frame))) => frame,
+                    Ok(None) => break,
+                    Ok(Some(Err(err))) => {
                         yield Err(LlmError::Provider(err.to_string()));
                         return;
                     }
-                };
-                buffer.push_str(&String::from_utf8_lossy(&frame));
-                while let Some(newline) = buffer.find('\n') {
-                    let line: String = buffer.drain(..=newline).collect();
-                    if line.trim().is_empty() {
-                        continue;
+                    Err(err) => {
+                        yield Err(err);
+                        return;
                     }
-                    match accumulator.on_line(line.trim()) {
-                        Ok(chunks) => {
-                            for chunk in chunks {
-                                yield Ok(chunk);
-                            }
-                        }
-                        Err(err) => {
-                            yield Err(err);
-                            return;
-                        }
+                };
+                for result in decoder.on_frame(&frame) {
+                    let failed = result.is_err();
+                    yield result;
+                    if failed {
+                        return;
                     }
                 }
             }
@@ -414,6 +479,45 @@ mod tests {
                     },
                 ]
             );
+        }
+
+        #[test]
+        fn characters_split_across_frames_survive() {
+            let stream = concat!(
+                r#"{"message": {"role": "assistant", "content": "Kør 🚀"}, "done": false}"#,
+                "\n",
+                r#"{"message": {"role": "assistant", "content": ""}, "done": true}"#,
+                "\n",
+            )
+            .as_bytes();
+            let in_o = position(stream, "ø") + 1;
+            let in_rocket = position(stream, "🚀") + 2;
+            let mut decoder = NdjsonDecoder::default();
+
+            let chunks: Vec<_> = [
+                &stream[..in_o],
+                &stream[in_o..in_rocket],
+                &stream[in_rocket..],
+            ]
+            .iter()
+            .flat_map(|frame| decoder.on_frame(frame))
+            .map(|result| result.expect("valid stream"))
+            .collect();
+
+            assert_eq!(
+                chunks,
+                vec![
+                    CompletionChunk::TextDelta("Kør 🚀".to_owned()),
+                    CompletionChunk::TextDone,
+                ]
+            );
+        }
+
+        fn position(haystack: &[u8], needle: &str) -> usize {
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle.as_bytes())
+                .expect("needle in haystack")
         }
 
         #[test]

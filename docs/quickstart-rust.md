@@ -82,6 +82,11 @@ structs (see [Adding an action](adding-actions.md)).
 OpenAI-compatible server — e.g. vLLM:
 `OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_MODEL=<model>`, plus
 `OPENAI_API_KEY` if the server wants one), then `ANTHROPIC_API_KEY`.
+The chosen provider also reads `<PROVIDER>_TIMEOUT_SECS`, the deadline of a
+whole completion (default 60), and `<PROVIDER>_IDLE_TIMEOUT_SECS`, the
+longest wait for the next piece of a streamed answer (default 30), with
+`OLLAMA_`, `OPENAI_` or `ANTHROPIC_` as prefix. A value that is not a
+positive whole number of seconds fails `from_env`.
 
 ## 3. Mount
 

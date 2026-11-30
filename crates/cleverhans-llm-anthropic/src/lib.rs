@@ -13,6 +13,12 @@
 //! itself contains `__` would round-trip wrong — the decoded ID then simply
 //! fails validation as unknown (propose-only makes a bad mapping safe, not
 //! silent), but avoid `__` in action IDs when using this provider.
+//!
+//! # Timeouts
+//!
+//! [`AnthropicConfig::timeouts`] bounds the connection, the whole completion
+//! and every wait for the next piece of a streamed answer
+//! ([`LlmTimeouts`]).
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -23,6 +29,7 @@ use cleverhans_core::error::LlmError;
 use cleverhans_core::seams::{
     ChatRole, CompletionChunk, CompletionItem, CompletionRequest, CompletionStream, LlmProvider,
 };
+pub use cleverhans_core::timeouts::LlmTimeouts;
 
 /// Default model; override via [`AnthropicConfig::model`].
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";
@@ -38,6 +45,9 @@ pub struct AnthropicConfig {
     pub max_tokens: u32,
     /// API origin; override for gateways or tests.
     pub base_url: String,
+    /// Connect timeout, deadline of a whole completion and idle timeout of
+    /// a streamed answer. Defaults: 10 s, 60 s, 30 s.
+    pub timeouts: LlmTimeouts,
 }
 
 impl AnthropicConfig {
@@ -49,6 +59,7 @@ impl AnthropicConfig {
             model: DEFAULT_MODEL.to_owned(),
             max_tokens: 4096,
             base_url: "https://api.anthropic.com".to_owned(),
+            timeouts: LlmTimeouts::default(),
         }
     }
 }
@@ -60,13 +71,41 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// Builds a provider with its own HTTP client.
+    /// Builds a provider with its own HTTP client, which applies the
+    /// connect timeout.
+    ///
+    /// # Panics
+    ///
+    /// When the TLS backend cannot be initialized — the same condition under
+    /// which `reqwest::Client::new` panics.
     #[must_use]
     pub fn new(config: AnthropicConfig) -> Self {
-        Self {
-            config,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(config.timeouts.connect)
+            .build()
+            .expect("TLS backend initializes");
+        Self { config, http }
+    }
+
+    async fn send(&self, body: &Value) -> Result<reqwest::Response, LlmError> {
+        self.http
+            .post(format!("{}/v1/messages", self.config.base_url))
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| send_error(&err, &self.config.timeouts))
+    }
+}
+
+/// A failed send: a connect timeout is an [`LlmError::Timeout`], anything
+/// else a provider error.
+fn send_error(err: &reqwest::Error, timeouts: &LlmTimeouts) -> LlmError {
+    if err.is_connect() && err.is_timeout() {
+        timeouts.connect_error()
+    } else {
+        LlmError::Provider(err.to_string())
     }
 }
 
@@ -312,24 +351,64 @@ impl SseAccumulator {
     }
 }
 
+type ChunkResults = Vec<Result<CompletionChunk, LlmError>>;
+
+/// Splits network frames into SSE lines and feeds `data:` events to the
+/// accumulator. Bytes are buffered and only complete lines are decoded, so a
+/// multi-byte character split across two frames survives (`\n` never occurs
+/// inside a UTF-8 sequence). Other lines and events that do not parse are
+/// skipped. After an error the decoder ignores the rest of the stream.
+#[derive(Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+    accumulator: SseAccumulator,
+    failed: bool,
+}
+
+impl SseDecoder {
+    fn on_frame(&mut self, frame: &[u8]) -> ChunkResults {
+        let mut out = Vec::new();
+        self.buffer.extend_from_slice(frame);
+        while !self.failed {
+            let Some(newline) = self.buffer.iter().position(|&byte| byte == b'\n') else {
+                break;
+            };
+            let raw: Vec<u8> = self.buffer.drain(..=newline).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<SseEvent>(data.trim()) else {
+                continue;
+            };
+            match self.accumulator.on_event(event) {
+                Ok(chunks) => out.extend(chunks.into_iter().map(Ok)),
+                Err(err) => {
+                    out.push(Err(err));
+                    self.failed = true;
+                }
+            }
+        }
+        out
+    }
+}
+
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     async fn complete(&self, request: CompletionRequest) -> Result<Vec<CompletionItem>, LlmError> {
         let body = build_body(&self.config, &request);
-        let response = self
-            .http
-            .post(format!("{}/v1/messages", self.config.base_url))
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
-        let status = response.status();
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
+        let clock = self.config.timeouts.start();
+        let (status, payload) = clock
+            .within(async {
+                let response = self.send(&body).await?;
+                let status = response.status();
+                let payload: Value = response
+                    .json()
+                    .await
+                    .map_err(|err| LlmError::Provider(err.to_string()))?;
+                Ok::<_, LlmError>((status, payload))
+            })
+            .await??;
         if !status.is_success() {
             return Err(LlmError::Provider(format!(
                 "anthropic api returned {status}: {payload}"
@@ -342,22 +421,18 @@ impl LlmProvider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionStream, LlmError> {
-        use futures_util::StreamExt;
-
         let mut body = build_body(&self.config, &request);
         body["stream"] = json!(true);
-        let response = self
-            .http
-            .post(format!("{}/v1/messages", self.config.base_url))
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| LlmError::Provider(err.to_string()))?;
+        let clock = self.config.timeouts.start();
+        let response = clock.within(self.send(&body)).await??;
         let status = response.status();
         if !status.is_success() {
-            let payload = response.text().await.unwrap_or_default();
+            let payload = clock
+                .within(response.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(LlmError::Provider(format!(
                 "anthropic api returned {status}: {payload}"
             )));
@@ -365,37 +440,25 @@ impl LlmProvider for AnthropicProvider {
 
         let mut bytes = response.bytes_stream();
         let stream = async_stream::stream! {
-            let mut accumulator = SseAccumulator::default();
-            let mut buffer = String::new();
-            while let Some(frame) = bytes.next().await {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(err) => {
+            let mut decoder = SseDecoder::default();
+            loop {
+                let frame = match clock.next(&mut bytes).await {
+                    Ok(Some(Ok(frame))) => frame,
+                    Ok(None) => break,
+                    Ok(Some(Err(err))) => {
                         yield Err(LlmError::Provider(err.to_string()));
                         return;
                     }
+                    Err(err) => {
+                        yield Err(err);
+                        return;
+                    }
                 };
-                buffer.push_str(&String::from_utf8_lossy(&frame));
-                // SSE frames are line-delimited; a network chunk may split a
-                // line, so only complete lines leave the buffer.
-                while let Some(newline) = buffer.find('\n') {
-                    let line: String = buffer.drain(..=newline).collect();
-                    let Some(data) = line.trim().strip_prefix("data:") else {
-                        continue;
-                    };
-                    let Ok(event) = serde_json::from_str::<SseEvent>(data.trim()) else {
-                        continue;
-                    };
-                    match accumulator.on_event(event) {
-                        Ok(chunks) => {
-                            for chunk in chunks {
-                                yield Ok(chunk);
-                            }
-                        }
-                        Err(err) => {
-                            yield Err(err);
-                            return;
-                        }
+                for result in decoder.on_frame(&frame) {
+                    let failed = result.is_err();
+                    yield result;
+                    if failed {
+                        return;
                     }
                 }
             }
@@ -557,6 +620,48 @@ mod tests {
             let result = acc.on_event(event);
 
             assert!(matches!(result, Err(LlmError::Provider(msg)) if msg.contains("refusal")));
+        }
+
+        #[test]
+        fn characters_split_across_frames_survive() {
+            let stream = concat!(
+                "event: content_block_start\n",
+                r#"data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}"#,
+                "\n\nevent: content_block_delta\n",
+                r#"data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Kør 🚀"}}"#,
+                "\n\nevent: content_block_stop\n",
+                r#"data: {"type": "content_block_stop", "index": 0}"#,
+                "\n\n",
+            )
+            .as_bytes();
+            let in_o = position(stream, "ø") + 1;
+            let in_rocket = position(stream, "🚀") + 2;
+            let mut decoder = SseDecoder::default();
+
+            let chunks: Vec<_> = [
+                &stream[..in_o],
+                &stream[in_o..in_rocket],
+                &stream[in_rocket..],
+            ]
+            .iter()
+            .flat_map(|frame| decoder.on_frame(frame))
+            .map(|result| result.expect("valid stream"))
+            .collect();
+
+            assert_eq!(
+                chunks,
+                vec![
+                    CompletionChunk::TextDelta("Kør 🚀".to_owned()),
+                    CompletionChunk::TextDone,
+                ]
+            );
+        }
+
+        fn position(haystack: &[u8], needle: &str) -> usize {
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle.as_bytes())
+                .expect("needle in haystack")
         }
 
         #[test]

@@ -365,3 +365,30 @@ def test_a_reader_that_matches_no_view_fails_construction_naming_it():
             view_readers={"record.history": handler},
             llm={"provider": "scripted", "script": []},
         )
+
+
+def test_a_built_in_provider_takes_the_deadline_and_idle_timeout_in_seconds():
+    async def handler(params, principal):
+        return {}
+
+    make_agent(
+        handler,
+        llm={"provider": "ollama", "model": "qwen3", "timeout_secs": 45, "idle_timeout_secs": 10},
+    )
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "30"])
+def test_a_timeout_that_is_not_a_positive_whole_number_fails_construction(bad):
+    async def handler(params, principal):
+        return {}
+
+    with pytest.raises(ValueError, match="`timeout_secs` as a positive whole number of seconds"):
+        make_agent(
+            handler,
+            llm={
+                "provider": "openai",
+                "model": "m",
+                "base_url": "http://localhost:8000/v1",
+                "timeout_secs": bad,
+            },
+        )
