@@ -79,6 +79,7 @@ fn context_from_pb(context: pb::Context) -> core::Context {
         selected_record_id: context.selected_record_id,
         view_type: context.view_type,
         extensions: context.extensions.map(struct_to_map).unwrap_or_default(),
+        views: context.views,
     }
 }
 
@@ -116,6 +117,10 @@ pub fn client_event(event: pb::ClientEvent) -> Result<core::ClientEvent, Convert
             proposal_id: reject.proposal_id,
             reason: reject.reason,
         }),
+        Event::RequestSuggestion(request) => Ok(core::ClientEvent::RequestSuggestion {
+            suggestion_id: request.suggestion_id,
+            request_id: request.request_id,
+        }),
     }
 }
 
@@ -146,6 +151,7 @@ pub fn server_event(event: core::ServerEvent) -> pb::ServerEvent {
             preview: proposal.preview.map(preview_to_pb),
             context_seq: proposal.context_seq,
             turn_msg_id: proposal.turn_msg_id,
+            request_id: proposal.request_id,
         }),
         core::ServerEvent::ProposalStateChanged {
             proposal_id,
@@ -166,6 +172,21 @@ pub fn server_event(event: core::ServerEvent) -> pb::ServerEvent {
             code,
             message,
             recoverable,
+        }),
+        core::ServerEvent::SuggestionResult {
+            request_id,
+            suggestion_id,
+            status,
+            value,
+            proposal_ids,
+            note,
+        } => Event::SuggestionResult(pb::SuggestionResult {
+            request_id,
+            suggestion_id,
+            status: status.to_string(),
+            value: value.as_ref().map(value_to_pb),
+            proposal_ids,
+            note,
         }),
     };
     pb::ServerEvent { event: Some(event) }
@@ -220,6 +241,48 @@ mod tests {
                 }
             );
         }
+
+        #[test]
+        fn maps_request_suggestion() {
+            let event = pb::ClientEvent {
+                event: Some(pb::client_event::Event::RequestSuggestion(
+                    pb::RequestSuggestion {
+                        suggestion_id: "note.title.suggest".to_owned(),
+                        request_id: "rq-1".to_owned(),
+                    },
+                )),
+            };
+
+            let result = client_event(event).expect("valid event");
+
+            assert_eq!(
+                result,
+                core::ClientEvent::RequestSuggestion {
+                    suggestion_id: "note.title.suggest".to_owned(),
+                    request_id: "rq-1".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn maps_the_views_of_the_context() {
+            let event = pb::ClientEvent {
+                event: Some(pb::client_event::Event::Init(pb::Init {
+                    spec_version: "0.1".to_owned(),
+                    context: Some(pb::Context {
+                        route: "/notes/n-1".to_owned(),
+                        views: vec!["note.open".to_owned(), "note.recent".to_owned()],
+                        ..pb::Context::default()
+                    }),
+                })),
+            };
+
+            let Ok(core::ClientEvent::Init { context, .. }) = client_event(event) else {
+                panic!("an init");
+            };
+
+            assert_eq!(context.views, vec!["note.open", "note.recent"]);
+        }
     }
 
     mod server_event {
@@ -240,6 +303,47 @@ mod tests {
                 panic!("wrong variant: {event:?}");
             };
             assert_eq!(changed.state, "executed");
+        }
+
+        #[test]
+        fn a_suggestion_result_carries_every_field_with_a_string_status() {
+            let event = server_event(core::ServerEvent::SuggestionResult {
+                request_id: "rq-1".to_owned(),
+                suggestion_id: "note.title.suggest".to_owned(),
+                status: core::SuggestionStatus::Suggested,
+                value: Some(json!("Weekly review")),
+                proposal_ids: vec![],
+                note: None,
+            });
+
+            let Some(pb::server_event::Event::SuggestionResult(result)) = event.event else {
+                panic!("wrong variant: {event:?}");
+            };
+            assert_eq!(result.request_id, "rq-1");
+            assert_eq!(result.suggestion_id, "note.title.suggest");
+            assert_eq!(result.status, "suggested");
+            assert_eq!(result.value.map(pb_to_value), Some(json!("Weekly review")));
+            assert!(result.proposal_ids.is_empty() && result.note.is_none());
+        }
+
+        #[test]
+        fn a_suggested_proposal_carries_its_request_id() {
+            let event = server_event(core::ServerEvent::ActionProposal(core::ActionProposal {
+                proposal_id: "prop-1".to_owned(),
+                action_id: "note.archive".to_owned(),
+                params: JsonMap::new(),
+                block_type: "confirm".to_owned(),
+                slots: JsonMap::new(),
+                preview: None,
+                context_seq: 0,
+                turn_msg_id: None,
+                request_id: Some("rq-1".to_owned()),
+            }));
+
+            let Some(pb::server_event::Event::ActionProposal(proposal)) = event.event else {
+                panic!("wrong variant: {event:?}");
+            };
+            assert_eq!(proposal.request_id.as_deref(), Some("rq-1"));
         }
     }
 }

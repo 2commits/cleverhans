@@ -8,9 +8,9 @@ the TypeScript envelope types (see below).
 
 | File | Describes | Status |
 |---|---|---|
-| [`client-event.json`](client-event.json) | `ClientEvent`, app frontend → agent (SPEC.md §6.2): `Init`, `ContextUpdate`, `UserMessage`, `ConfirmAction`, `RejectAction`, and the `Context` snapshot | The machine-readable form of the JSON encoding of the envelope (SPEC.md §6) |
-| [`server-event.json`](server-event.json) | `ServerEvent`, agent → app frontend (SPEC.md §6.3, §6.4): `ChatMessage`, `ActionProposal`, `ProposalStateChanged`, `Error`, and the `DryRunPreview` | The machine-readable form of the JSON encoding of the envelope (SPEC.md §6) |
-| [`registry.json`](registry.json) | The declarative registry document (SPEC.md §4): blocks, actions, params, slots, display metadata, `context_params` | Describes the reference implementation's document; SPEC.md calls this serialization non-normative |
+| [`client-event.json`](client-event.json) | `ClientEvent`, app frontend → agent (SPEC.md §6.2): `Init`, `ContextUpdate`, `UserMessage`, `ConfirmAction`, `RejectAction`, `RequestSuggestion`, and the `Context` snapshot (with the view IDs a chat turn reads) | The machine-readable form of the JSON encoding of the envelope (SPEC.md §6) |
+| [`server-event.json`](server-event.json) | `ServerEvent`, agent → app frontend (SPEC.md §6.3, §6.4): `ChatMessage`, `ActionProposal`, `ProposalStateChanged`, `Error`, `SuggestionResult`, and the `DryRunPreview` | The machine-readable form of the JSON encoding of the envelope (SPEC.md §6) |
+| [`registry.json`](registry.json) | The declarative registry document (SPEC.md §4): blocks, actions, params, slots, display metadata, views (§4.4), suggestion points (§4.5), `context_params` | Describes the reference implementation's document; SPEC.md calls this serialization non-normative |
 
 Each file is self-contained: shared shapes sit under `$defs`, with no
 reference to another file. Every message and shape has its own named
@@ -29,7 +29,11 @@ The envelope evolves additively within a major version (SPEC.md §13), so the
 envelope schemas never set `additionalProperties: false`: a receiver ignores
 fields it does not know. `ProposalStateChanged.state` is a plain string, not
 an enum, on purpose (SPEC.md §11): a frontend treats an unrecognized state as
-terminal.
+terminal. `SuggestionResult.status` is a plain string for the same reason
+(SPEC.md §6.3): a frontend treats an unrecognized status as `none`.
+`ActionProposal.request_id` and `SuggestionResult.value` are left out of the
+JSON when they are empty, as SPEC.md §6.3 and §6.4 describe them, instead of
+written as `null`.
 
 ### Generated TypeScript types
 
@@ -55,11 +59,23 @@ names the `Context` snapshot `AppContext`.
 
 The registry document is closed: an unknown field at any level is an error,
 exactly as `RegistrySchema::from_json` rejects it. The schema checks
-structure, value types and the `context_params` path grammar. Some rules
-stay with the loader and the registry builder, because a schema cannot state
-them: the `spec_version` compatibility rule (same major.minor prefix as the
-implementation), unique action and block IDs, actions that name a registered
-block type, and a dry-run handler exactly for mutating actions.
+structure, value types, the `context_params` path grammar, and that a
+suggestion point sets exactly one of `value` and a non-empty `actions`
+(`RegistrySchema::from_json` checks that too). Some rules stay with the
+loader and the registry builder, because a schema cannot state them:
+
+- the `spec_version` compatibility rule (same major.minor prefix as the
+  implementation);
+- unique block IDs, and one ID namespace across actions, views and
+  suggestion points (SPEC.md §4.4);
+- actions that name a registered block type, and a dry-run handler exactly
+  for mutating actions;
+- view params that are all `source: context`, and a reader attached to
+  every view and to no other ID (SPEC.md §4.4, §9.9);
+- suggestion points whose `views` name registered views and whose
+  `actions` name registered actions (SPEC.md §4.5);
+- with `RegistrySchema::context_resolver`, a `context_params` mapping for
+  every context-sourced param of every action and every view.
 
 ### Editor support
 
@@ -175,8 +191,8 @@ Run it with `cargo test -p cleverhans-core --test spec_schema_growth`.
 - **WebSocket + JSON binding (SPEC.md §11):** the AsyncAPI 3.1 document
   [`spec/asyncapi.yaml`](../asyncapi.yaml) describes the binding as the
   reference implementation runs it (`cleverhans-ws-core`, `cleverhans-ws`,
-  `@cleverhans/react`'s `createWebSocketTransport`): one channel, the five
-  `ClientEvent` messages the frontend sends, the four `ServerEvent` messages
+  `@cleverhans/react`'s `createWebSocketTransport`): one channel, the six
+  `ClientEvent` messages the frontend sends, the five `ServerEvent` messages
   it receives, how a session starts and ends, and the `Error` codes the
   implementation sends. It does not copy the envelope: each payload is a
   reference to its entry in the two schemas above, declared as

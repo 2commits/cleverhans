@@ -24,10 +24,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use cleverhans_core::JsonMap;
-use cleverhans_core::envelope::{ActionProposal, ClientEvent, Context, DryRunPreview, ServerEvent};
+use cleverhans_core::envelope::{
+    ActionProposal, ClientEvent, Context, DryRunPreview, ServerEvent, SuggestionStatus,
+};
 use cleverhans_core::proposal::ProposalState;
 use cleverhans_core::registry::{
-    ActionDef, BlockDef, DisplayDef, ParamSource, ParamSpec, SlotSpec, ValueType,
+    ActionDef, BlockDef, DisplayDef, ParamSource, ParamSpec, SlotSpec, SuggestionDef, ValueType,
+    ViewDef,
 };
 use cleverhans_core::schema::RegistrySchema;
 
@@ -345,6 +348,7 @@ mod envelope {
             selected_record_id: Some("tx_581".to_owned()),
             view_type: Some("detail".to_owned()),
             extensions: cleverhans_core::slots! { "tenant": "acme" },
+            views: vec!["transaction.summary".to_owned()],
         }
     }
 
@@ -374,6 +378,7 @@ mod envelope {
             preview: Some(full_preview()),
             context_seq: 7,
             turn_msg_id: Some("m-1".to_owned()),
+            request_id: Some("rq-1".to_owned()),
         }
     }
 
@@ -397,6 +402,10 @@ mod envelope {
             ClientEvent::RejectAction {
                 proposal_id: "prop-1".to_owned(),
                 reason: Some("wrong transaction".to_owned()),
+            },
+            ClientEvent::RequestSuggestion {
+                suggestion_id: "transaction.note.suggest".to_owned(),
+                request_id: "rq-1".to_owned(),
             },
         ]
     }
@@ -444,6 +453,16 @@ mod envelope {
                     reason: None,
                 },
             ),
+            ClientEvent::RequestSuggestion {
+                suggestion_id,
+                request_id,
+            } => (
+                "RequestSuggestion",
+                ClientEvent::RequestSuggestion {
+                    suggestion_id: suggestion_id.clone(),
+                    request_id: request_id.clone(),
+                },
+            ),
         };
         Example { def, full, minimal }
     }
@@ -467,6 +486,16 @@ mod envelope {
                 message: "frame is not a ClientEvent".to_owned(),
                 recoverable: true,
             },
+            // Every field set, so `value` and `proposal_ids` appear together
+            // here although the agent never sends both (spec §6.3).
+            ServerEvent::SuggestionResult {
+                request_id: "rq-1".to_owned(),
+                suggestion_id: "transaction.note.suggest".to_owned(),
+                status: SuggestionStatus::Suggested,
+                value: Some(json!("Waiting for the signed contract")),
+                proposal_ids: vec!["prop-1".to_owned()],
+                note: Some("from the last three notes".to_owned()),
+            },
         ]
     }
 
@@ -488,6 +517,7 @@ mod envelope {
                     slots: JsonMap::new(),
                     preview: None,
                     turn_msg_id: None,
+                    request_id: None,
                     ..proposal.clone()
                 }),
             ),
@@ -512,6 +542,22 @@ mod envelope {
                     code: code.clone(),
                     message: message.clone(),
                     recoverable: *recoverable,
+                },
+            ),
+            ServerEvent::SuggestionResult {
+                request_id,
+                suggestion_id,
+                status,
+                ..
+            } => (
+                "SuggestionResult",
+                ServerEvent::SuggestionResult {
+                    request_id: request_id.clone(),
+                    suggestion_id: suggestion_id.clone(),
+                    status: *status,
+                    value: None,
+                    proposal_ids: Vec::new(),
+                    note: None,
                 },
             ),
         };
@@ -648,6 +694,50 @@ mod envelope {
                 "the state description does not name `{state}`"
             );
         }
+    }
+
+    #[test]
+    fn every_known_suggestion_status_validates() {
+        let server = schema("server-event.json");
+        let server_all = validator(&server);
+        let statuses = serde_variants::<SuggestionStatus>(json!("?"));
+        assert_eq!(statuses.len(), 3, "suggested, none and failed");
+
+        for status in &statuses {
+            let event = json!({
+                "type": "suggestion_result",
+                "request_id": "rq-1",
+                "suggestion_id": "transaction.note.suggest",
+                "status": status,
+                "proposal_ids": [],
+            });
+            assert_valid(&server_all, &event, &format!("status `{status}`"));
+            assert!(
+                def(&server, "SuggestionResult")["properties"]["status"]["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&format!("`{status}`"))),
+                "the status description does not name `{status}`"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_suggestion_status_is_valid_on_the_wire() {
+        // A plain string on purpose (spec §6.3): a later status validates,
+        // and a frontend reads it as `none`.
+        let event = json!({
+            "type": "suggestion_result",
+            "request_id": "rq-1",
+            "suggestion_id": "transaction.note.suggest",
+            "status": "partly_suggested",
+            "proposal_ids": [],
+        });
+
+        assert_valid(
+            &validator(&schema("server-event.json")),
+            &event,
+            "an unknown status",
+        );
     }
 
     fn client_shapes() -> Vec<Shape> {
@@ -835,12 +925,58 @@ mod registry {
         }
     }
 
+    fn full_view() -> ViewDef {
+        ViewDef {
+            id: "transaction.summary".to_owned(),
+            description: "The open transaction: parties, country and status".to_owned(),
+            params: vec![ParamSpec {
+                name: "transactionId".to_owned(),
+                description: String::new(),
+                ty: ValueType::String,
+                source: ParamSource::Context,
+                required: true,
+            }],
+            authz_key: "transaction.read".to_owned(),
+        }
+    }
+
+    fn value_point() -> SuggestionDef {
+        SuggestionDef {
+            id: "transaction.note.suggest".to_owned(),
+            description: "Suggest a short note for this transaction".to_owned(),
+            views: vec!["transaction.summary".to_owned()],
+            value: Some(ValueType::String),
+            actions: None,
+        }
+    }
+
+    fn action_point() -> SuggestionDef {
+        SuggestionDef {
+            id: "transaction.review.suggest".to_owned(),
+            description: "Suggest fixes for this transaction".to_owned(),
+            views: Vec::new(),
+            value: None,
+            actions: Some(vec!["transaction.setCountry".to_owned()]),
+        }
+    }
+
+    /// Every field set, for key parity only: a suggestion point sets exactly
+    /// one of `value` and `actions`, so the loader refuses this one.
+    fn full_suggestion() -> SuggestionDef {
+        SuggestionDef {
+            actions: action_point().actions,
+            ..value_point()
+        }
+    }
+
     fn full_document() -> RegistrySchema {
         RegistrySchema {
             schema_uri: Some("https://cleverhans.dev/spec/v0.1/registry.json".to_owned()),
             spec_version: "0.1".to_owned(),
             blocks: vec![full_block()],
             actions: vec![full_action()],
+            views: vec![full_view()],
+            suggestions: vec![value_point(), action_point()],
             context_params: [("transactionId".to_owned(), "selected_record_id".to_owned())].into(),
         }
     }
@@ -908,7 +1044,54 @@ mod registry {
                 full: to_value(&full_display()),
                 reads: reads::<DisplayDef>,
             },
+            Shape {
+                file,
+                pointer: "/$defs/ViewDef".to_owned(),
+                full: to_value(&full_view()),
+                reads: reads::<ViewDef>,
+            },
+            Shape {
+                file,
+                pointer: "/$defs/SuggestionDef".to_owned(),
+                full: to_value(&full_suggestion()),
+                reads: reads::<SuggestionDef>,
+            },
         ]
+    }
+
+    #[test]
+    fn the_full_document_loads_and_both_point_kinds_validate_on_their_own() {
+        let document = to_value(&full_document());
+        let own = narrowed(&schema("registry.json"), "/$defs/SuggestionDef");
+
+        RegistrySchema::from_json(&document.to_string()).expect("the full document loads");
+        for point in [value_point(), action_point()] {
+            assert_valid(&own, &to_value(&point), &point.id);
+        }
+        assert!(
+            !own.is_valid(&to_value(&full_suggestion())),
+            "a point with both value and actions must not validate"
+        );
+    }
+
+    #[test]
+    fn every_registry_definition_has_a_parity_check() {
+        let checked: BTreeSet<String> = shapes()
+            .iter()
+            .map(|shape| shape.pointer.clone())
+            .filter(|pointer| !pointer.is_empty())
+            .collect();
+        // Enumerations and value types have their own tests above.
+        let defined: BTreeSet<String> = object_keys(&schema("registry.json")["$defs"])
+            .into_iter()
+            .filter(|name| name != "ParamSource" && name != "ValueType")
+            .map(|name| format!("/$defs/{name}"))
+            .collect();
+
+        assert_eq!(
+            checked, defined,
+            "registry.json: a definition has no parity check"
+        );
     }
 
     #[test]
@@ -1064,6 +1247,24 @@ mod registry {
                   "mutates": true,
                   "authz_key": "record.remove",
                   "display": { "title": "Remove record" } }
+            ],
+            "views": [
+                { "id": "record.summary",
+                  "description": "The selected record: title and state",
+                  "params": [
+                      { "name": "recordId", "type": "string", "source": "context",
+                        "required": true }
+                  ],
+                  "authz_key": "record.read" }
+            ],
+            "suggestions": [
+                { "id": "record.title.suggest",
+                  "description": "Suggest a title for the selected record",
+                  "views": ["record.summary"],
+                  "value": "string" },
+                { "id": "record.cleanup.suggest",
+                  "description": "Suggest how to clean up the selected record",
+                  "actions": ["record.remove"] }
             ],
             "context_params": { "recordId": "selected_record_id" }
         })
@@ -1291,6 +1492,94 @@ mod registry {
                 "missing display title",
                 edited(remove("/actions/0/display", "title")),
             ),
+            // Views (spec §4.4).
+            ("views not an array", edited(set("/views", json!({})))),
+            (
+                "unknown view field",
+                edited(insert("/views/0", "extra", json!(1))),
+            ),
+            ("missing view id", edited(remove("/views/0", "id"))),
+            (
+                "missing view description",
+                edited(remove("/views/0", "description")),
+            ),
+            (
+                "missing view authz_key",
+                edited(remove("/views/0", "authz_key")),
+            ),
+            (
+                "view params not an array",
+                edited(set("/views/0/params", json!({}))),
+            ),
+            (
+                "null view params",
+                edited(set("/views/0/params", Value::Null)),
+            ),
+            (
+                "view param without source",
+                edited(remove("/views/0/params/0", "source")),
+            ),
+            // Suggestion points (spec §4.5).
+            (
+                "suggestions not an array",
+                edited(set("/suggestions", json!({}))),
+            ),
+            (
+                "unknown suggestion field",
+                edited(insert("/suggestions/0", "extra", json!(1))),
+            ),
+            (
+                "missing suggestion id",
+                edited(remove("/suggestions/0", "id")),
+            ),
+            (
+                "missing suggestion description",
+                edited(remove("/suggestions/0", "description")),
+            ),
+            (
+                "suggestion views not strings",
+                edited(set("/suggestions/0/views", json!([1]))),
+            ),
+            (
+                "null suggestion views",
+                edited(set("/suggestions/0/views", Value::Null)),
+            ),
+            (
+                "both value and actions",
+                edited(insert(
+                    "/suggestions/0",
+                    "actions",
+                    json!(["record.remove"]),
+                )),
+            ),
+            (
+                "neither value nor actions",
+                edited(remove("/suggestions/0", "value")),
+            ),
+            (
+                "empty actions",
+                edited(set("/suggestions/1/actions", json!([]))),
+            ),
+            (
+                "actions not strings",
+                edited(set("/suggestions/1/actions", json!([1]))),
+            ),
+            (
+                "null actions",
+                edited(set("/suggestions/1/actions", Value::Null)),
+            ),
+            (
+                "null value",
+                edited(set("/suggestions/0/value", Value::Null)),
+            ),
+            (
+                "null value beside actions",
+                edited(insert("/suggestions/1", "value", Value::Null)),
+            ),
+            (
+                "unknown suggestion value type",
+                edited(set("/suggestions/0/value", json!("date"))),
+            ),
         ];
 
         let validator = validator(&schema("registry.json"));
@@ -1434,6 +1723,46 @@ mod registry {
             (
                 "empty strings",
                 edited(set("/actions/0/authz_key", json!(""))),
+            ),
+            (
+                "no views and no suggestions",
+                edited(|doc| {
+                    remove("", "views")(doc);
+                    remove("", "suggestions")(doc);
+                }),
+            ),
+            ("empty views", edited(set("/views", json!([])))),
+            ("empty suggestions", edited(set("/suggestions", json!([])))),
+            (
+                "a view without params",
+                edited(remove("/views/0", "params")),
+            ),
+            (
+                "a view with empty params",
+                edited(set("/views/0/params", json!([]))),
+            ),
+            (
+                "a point without views",
+                edited(remove("/suggestions/0", "views")),
+            ),
+            (
+                "a point with empty views",
+                edited(set("/suggestions/0/views", json!([]))),
+            ),
+            (
+                "a string_enum value point",
+                edited(set(
+                    "/suggestions/0/value",
+                    json!({ "string_enum": ["draft", "final"] }),
+                )),
+            ),
+            (
+                "a json value point",
+                edited(set("/suggestions/0/value", json!("json"))),
+            ),
+            (
+                "an action point with views",
+                edited(insert("/suggestions/1", "views", json!(["record.summary"]))),
             ),
         ];
 

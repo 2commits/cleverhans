@@ -1,7 +1,10 @@
-//! The action/block registry — the closed, app-owned contract (spec §4).
+//! The action/block registry — the closed, app-owned contract (spec §4),
+//! with the views the model may be shown (§4.4) and the suggestion points a
+//! frontend may name (§4.5).
 //!
-//! Both sides reference the registry; neither owns the other. Handlers and
-//! dry-runs live here backend-side but never cross the envelope.
+//! Both sides reference the registry; neither owns the other. Handlers,
+//! dry-runs and view readers live here backend-side but never cross the
+//! envelope.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,7 +14,9 @@ use serde_json::json;
 
 use crate::JsonMap;
 use crate::error::{RegistryError, ValidationFailure};
-use crate::seams::{ActionHandler, AsyncSlotBuilder, DryRunHandler, SlotBuilder, ToolDef};
+use crate::seams::{
+    ActionHandler, AsyncSlotBuilder, DryRunHandler, SlotBuilder, ToolDef, ViewReader,
+};
 
 /// Where a parameter's value comes from (spec §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +72,11 @@ impl ValueType {
         }
     }
 
-    fn json_schema(&self) -> serde_json::Value {
+    /// The JSON Schema fragment the model sees for a value of this type: in
+    /// a tool's parameter schema, and as the `value` parameter of a value
+    /// suggestion point's tool (spec §4.5).
+    #[must_use]
+    pub fn json_schema(&self) -> serde_json::Value {
         match self {
             Self::String => json!({"type": "string"}),
             Self::Integer => json!({"type": "integer"}),
@@ -209,6 +218,109 @@ pub struct DisplayDef {
     pub tags: Vec<String>,
 }
 
+/// The wire-visible metadata of one view (spec §4.4): a named, read-only
+/// projection of app data that the app computes for the principal and the
+/// framework shows to the model. The reader that computes it is
+/// backend-private ([`ViewReader`], attached at build).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewDef {
+    /// Inert key (spec §3), unique across actions, views and suggestion
+    /// points.
+    pub id: String,
+    /// Tells the model what the data is; shown to the model with the data.
+    pub description: String,
+    /// What the reader needs to know which data to compute. Every param is
+    /// context-sourced (enforced at build): the model never parameterizes a
+    /// read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamSpec>,
+    /// Opaque permission key handed to the app's authz resolver.
+    pub authz_key: String,
+}
+
+/// One suggestion point (spec §4.5): a place where the frontend may ask for
+/// a suggestion without a user utterance. Exactly one of
+/// [`SuggestionDef::value`] and [`SuggestionDef::actions`] is set (enforced
+/// at load and at build); [`SuggestionDef::yields`] reads which.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionDef {
+    /// Inert key (spec §3), unique across actions, views and suggestion
+    /// points; the frontend names it in `RequestSuggestion`.
+    pub id: String,
+    /// The instruction to the model: what to suggest here. It takes the
+    /// place of the user's utterance.
+    pub description: String,
+    /// Registered views read for a request, in order (spec §4.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
+    /// The point yields one value of this type.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub value: Option<ValueType>,
+    /// The point yields proposals of these registered actions; not empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub actions: Option<Vec<String>>,
+}
+
+/// Reads an optional field that, when present, must not be `null` — the
+/// registry schema does not allow `null` for `value` and `actions`, so the
+/// loader refuses it too.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// What a suggestion point yields (spec §4.5), read from a
+/// [`SuggestionDef`] by [`SuggestionDef::yields`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SuggestionYield<'a> {
+    /// One value of this type.
+    Value(&'a ValueType),
+    /// Proposals of these registered actions.
+    Actions(&'a [String]),
+}
+
+impl SuggestionDef {
+    /// What the point yields.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::AmbiguousSuggestion`] when both or neither of
+    /// `value` and `actions` are set, [`RegistryError::EmptySuggestionActions`]
+    /// when `actions` is empty.
+    pub fn yields(&self) -> Result<SuggestionYield<'_>, RegistryError> {
+        match (&self.value, &self.actions) {
+            (Some(ty), None) => Ok(SuggestionYield::Value(ty)),
+            (None, Some(actions)) if actions.is_empty() => {
+                Err(RegistryError::EmptySuggestionActions(self.id.clone()))
+            }
+            (None, Some(actions)) => Ok(SuggestionYield::Actions(actions)),
+            _ => Err(RegistryError::AmbiguousSuggestion(self.id.clone())),
+        }
+    }
+}
+
+/// A registered view: wire-visible definition plus its backend-private
+/// reader (spec §9.9).
+pub struct ViewRegistration<P> {
+    /// Wire-visible metadata.
+    pub def: ViewDef,
+    /// Computes the view's data under the principal.
+    pub reader: Arc<dyn ViewReader<P>>,
+}
+
 /// A registered action: wire-visible definition plus backend-private
 /// handlers that never cross the envelope.
 pub struct ActionRegistration<P> {
@@ -232,6 +344,8 @@ pub struct ActionRegistration<P> {
 pub struct Registry<P> {
     actions: BTreeMap<String, ActionRegistration<P>>,
     blocks: BTreeMap<String, BlockDef>,
+    views: BTreeMap<String, ViewRegistration<P>>,
+    suggestions: BTreeMap<String, SuggestionDef>,
     context_params: BTreeMap<String, String>,
     schema_uri: Option<String>,
 }
@@ -245,6 +359,10 @@ impl<P> Registry<P> {
             blocks: Vec::new(),
             pending: Vec::new(),
             attachments: Vec::new(),
+            views: Vec::new(),
+            pending_views: Vec::new(),
+            readers: Vec::new(),
+            suggestions: Vec::new(),
             context_params: BTreeMap::new(),
             schema_uri: None,
         }
@@ -274,6 +392,34 @@ impl<P> Registry<P> {
         self.blocks.values()
     }
 
+    /// Looks up a view registration (spec §4.4).
+    #[must_use]
+    pub fn view(&self, id: &str) -> Option<&ViewRegistration<P>> {
+        self.views.get(id)
+    }
+
+    /// All registered view definitions, in deterministic (ID) order.
+    pub fn view_defs(&self) -> impl Iterator<Item = &ViewDef> {
+        self.views.values().map(|reg| &reg.def)
+    }
+
+    /// Whether the registry declares at least one view.
+    #[must_use]
+    pub fn has_views(&self) -> bool {
+        !self.views.is_empty()
+    }
+
+    /// Looks up a suggestion point (spec §4.5).
+    #[must_use]
+    pub fn suggestion(&self, id: &str) -> Option<&SuggestionDef> {
+        self.suggestions.get(id)
+    }
+
+    /// All registered suggestion points, in deterministic (ID) order.
+    pub fn suggestion_defs(&self) -> impl Iterator<Item = &SuggestionDef> {
+        self.suggestions.values()
+    }
+
     /// The wire-visible registry as a versioned document — ID-sorted,
     /// `spec_version` = [`crate::SPEC_VERSION`]. The inverse of
     /// [`RegistryBuilder::from_schema`] modulo handlers: a `"$schema"`
@@ -285,46 +431,62 @@ impl<P> Registry<P> {
             spec_version: crate::SPEC_VERSION.to_owned(),
             blocks: self.blocks.values().cloned().collect(),
             actions: self.actions.values().map(|reg| reg.def.clone()).collect(),
+            views: self.views.values().map(|reg| reg.def.clone()).collect(),
+            suggestions: self.suggestions.values().cloned().collect(),
             context_params: self.context_params.clone(),
         }
     }
 
-    /// The registry as model-facing tool definitions. Only utterance-sourced
-    /// params are exposed — the model never sees context-sourced ones
-    /// (spec §4.1).
+    /// The registry's actions as model-facing tool definitions. Only
+    /// utterance-sourced params are exposed — the model never sees
+    /// context-sourced ones (spec §4.1). Views are never tools: the model
+    /// cannot request a read (spec §4.4).
     #[must_use]
     pub fn tool_defs(&self) -> Vec<ToolDef> {
         self.actions
             .values()
-            .map(|reg| {
-                let mut properties = JsonMap::new();
-                let mut required = Vec::new();
-                for param in reg
-                    .def
-                    .params
-                    .iter()
-                    .filter(|p| p.source == ParamSource::Utterance)
-                {
-                    let mut schema = param.ty.json_schema();
-                    if let Some(obj) = schema.as_object_mut() {
-                        obj.insert("description".to_owned(), json!(param.description));
-                    }
-                    properties.insert(param.name.clone(), schema);
-                    if param.required {
-                        required.push(param.name.clone());
-                    }
-                }
-                ToolDef {
-                    name: reg.def.id.clone(),
-                    description: reg.def.description.clone(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": properties,
-                        "required": required,
-                    }),
-                }
-            })
+            .map(|reg| action_tool_def(&reg.def))
             .collect()
+    }
+
+    /// The tool definitions of the named actions only, in the order given;
+    /// an ID that is not a registered action is skipped. What an action
+    /// suggestion point offers the model (spec §4.5).
+    #[must_use]
+    pub fn tool_defs_for(&self, action_ids: &[String]) -> Vec<ToolDef> {
+        action_ids
+            .iter()
+            .filter_map(|id| self.actions.get(id))
+            .map(|reg| action_tool_def(&reg.def))
+            .collect()
+    }
+}
+
+fn action_tool_def(def: &ActionDef) -> ToolDef {
+    let mut properties = JsonMap::new();
+    let mut required = Vec::new();
+    for param in def
+        .params
+        .iter()
+        .filter(|p| p.source == ParamSource::Utterance)
+    {
+        let mut schema = param.ty.json_schema();
+        if let Some(obj) = schema.as_object_mut() {
+            obj.insert("description".to_owned(), json!(param.description));
+        }
+        properties.insert(param.name.clone(), schema);
+        if param.required {
+            required.push(param.name.clone());
+        }
+    }
+    ToolDef {
+        name: def.id.clone(),
+        description: def.description.clone(),
+        parameters: json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        }),
     }
 }
 
@@ -335,6 +497,10 @@ pub struct RegistryBuilder<P> {
     blocks: Vec<BlockDef>,
     pending: Vec<ActionDef>,
     attachments: Vec<Attachment<P>>,
+    views: Vec<ViewRegistration<P>>,
+    pending_views: Vec<ViewDef>,
+    readers: Vec<(String, Arc<dyn ViewReader<P>>)>,
+    suggestions: Vec<SuggestionDef>,
     context_params: BTreeMap<String, String>,
     schema_uri: Option<String>,
 }
@@ -405,6 +571,8 @@ impl<P> RegistryBuilder<P> {
         let mut builder = Registry::builder();
         builder.blocks = schema.blocks;
         builder.pending = schema.actions;
+        builder.pending_views = schema.views;
+        builder.suggestions = schema.suggestions;
         builder.context_params = schema.context_params;
         builder.schema_uri = schema.schema_uri;
         builder
@@ -455,6 +623,8 @@ impl<P> RegistryBuilder<P> {
     /// #         id: "doc.publish".to_owned(), description: "publish".to_owned(),
     /// #         params: vec![], block_type: "confirm".to_owned(),
     /// #         mutates: true, authz_key: "doc.publish".to_owned(), display: None }],
+    /// #     views: vec![],
+    /// #     suggestions: vec![],
     /// #     context_params: Default::default(),
     /// # };
     ///
@@ -494,6 +664,71 @@ impl<P> RegistryBuilder<P> {
             slot_builder: binding.slot_builder,
             async_slots: binding.async_slots,
         });
+        self
+    }
+
+    /// Attaches the reader of a schema-declared view by view ID (spec §9.9)
+    /// — the [`RegistryBuilder::attach`] of views. Takes any impl: an async
+    /// closure, a struct, or an `Arc<dyn ViewReader<P>>`. Infallible here; a
+    /// reader for an undeclared view, a second reader, and a view left
+    /// without one are reported at [`RegistryBuilder::build`].
+    ///
+    /// ```
+    /// use cleverhans_core::JsonMap;
+    /// use cleverhans_core::registry::{RegistryBuilder, ViewDef};
+    /// use cleverhans_core::schema::RegistrySchema;
+    ///
+    /// #[derive(Clone)]
+    /// struct User;
+    ///
+    /// let schema = RegistrySchema {
+    ///     schema_uri: None,
+    ///     spec_version: cleverhans_core::SPEC_VERSION.to_owned(),
+    ///     blocks: vec![],
+    ///     actions: vec![],
+    ///     views: vec![ViewDef {
+    ///         id: "note.open".to_owned(),
+    ///         description: "The note the user has open: title and text".to_owned(),
+    ///         params: vec![],
+    ///         authz_key: "note.read".to_owned(),
+    ///     }],
+    ///     suggestions: vec![],
+    ///     context_params: Default::default(),
+    /// };
+    ///
+    /// let registry = RegistryBuilder::<User>::from_schema(schema)
+    ///     .attach_reader("note.open", |_params: JsonMap, _user: User| async move {
+    ///         Ok(serde_json::json!({ "title": "Weekly notes", "text": "Plan the review." }))
+    ///     })
+    ///     .build()
+    ///     .expect("valid registry");
+    /// assert!(registry.view("note.open").is_some());
+    /// ```
+    #[must_use]
+    pub fn attach_reader(
+        mut self,
+        id: impl Into<String>,
+        reader: impl ViewReader<P> + 'static,
+    ) -> Self {
+        self.readers.push((id.into(), Arc::new(reader)));
+        self
+    }
+
+    /// Registers a view with its reader — the programmatic counterpart of a
+    /// schema-declared view plus [`RegistryBuilder::attach_reader`].
+    #[must_use]
+    pub fn view(mut self, def: ViewDef, reader: impl ViewReader<P> + 'static) -> Self {
+        self.views.push(ViewRegistration {
+            def,
+            reader: Arc::new(reader),
+        });
+        self
+    }
+
+    /// Registers a suggestion point (spec §4.5).
+    #[must_use]
+    pub fn suggestion(mut self, def: SuggestionDef) -> Self {
+        self.suggestions.push(def);
         self
     }
 
@@ -539,8 +774,11 @@ impl<P> RegistryBuilder<P> {
     /// # Errors
     ///
     /// [`RegistryError`] on duplicate IDs, references to unregistered block
-    /// types, mutating actions without a dry-run handler, or schema defs
-    /// left without handlers ([`RegistryBuilder::attach`]).
+    /// types, mutating actions without a dry-run handler, schema defs left
+    /// without handlers ([`RegistryBuilder::attach`]) or readers
+    /// ([`RegistryBuilder::attach_reader`]), view params that are not
+    /// context-sourced, or suggestion points that name unregistered views or
+    /// actions or do not yield exactly one kind of thing.
     pub fn build(mut self) -> Result<Registry<P>, RegistryError> {
         // Resolve attachments against pending schema defs first, so the
         // invariant checks below (incl. mutates ⇒ dry_run) cover both the
@@ -597,13 +835,112 @@ impl<P> RegistryBuilder<P> {
                 return Err(RegistryError::DuplicateAction(id));
             }
         }
+        let views = attach_readers(self.views, self.pending_views, self.readers)?;
+        let mut suggestions = BTreeMap::new();
+        for def in self.suggestions {
+            let id = def.id.clone();
+            if suggestions.insert(id.clone(), def).is_some() {
+                return Err(RegistryError::DuplicateId(id));
+            }
+        }
+        check_reads(
+            actions.values().map(|reg| &reg.def),
+            views.values().map(|reg| &reg.def),
+            suggestions.values(),
+        )?;
         Ok(Registry {
             actions,
             blocks,
+            views,
+            suggestions,
             context_params: self.context_params,
             schema_uri: self.schema_uri,
         })
     }
+}
+
+/// Pairs schema-declared views with their attached readers and merges them
+/// with programmatically registered views, one per ID.
+fn attach_readers<P>(
+    registered: Vec<ViewRegistration<P>>,
+    mut pending: Vec<ViewDef>,
+    readers: Vec<(String, Arc<dyn ViewReader<P>>)>,
+) -> Result<BTreeMap<String, ViewRegistration<P>>, RegistryError> {
+    let mut views = BTreeMap::new();
+    for reg in registered {
+        let id = reg.def.id.clone();
+        if views.insert(id.clone(), reg).is_some() {
+            return Err(RegistryError::DuplicateId(id));
+        }
+    }
+    for (id, reader) in readers {
+        let Some(at) = pending.iter().position(|def| def.id == id) else {
+            return Err(if views.contains_key(&id) {
+                RegistryError::DuplicateReader(id)
+            } else {
+                RegistryError::UnknownReader(id)
+            });
+        };
+        let def = pending.remove(at);
+        if views.contains_key(&def.id) {
+            return Err(RegistryError::DuplicateId(def.id));
+        }
+        views.insert(def.id.clone(), ViewRegistration { def, reader });
+    }
+    if let Some(def) = pending.first() {
+        return Err(RegistryError::UnattachedView(def.id.clone()));
+    }
+    Ok(views)
+}
+
+/// The registry rules for views and suggestion points (spec §4.4, §4.5)
+/// that need the whole contract: one ID namespace across actions, views
+/// and suggestion points; context-sourced view params only; suggestion
+/// points that yield exactly one kind of thing and name only registered
+/// views and actions.
+fn check_reads<'a>(
+    actions: impl Iterator<Item = &'a ActionDef>,
+    views: impl Iterator<Item = &'a ViewDef>,
+    suggestions: impl Iterator<Item = &'a SuggestionDef>,
+) -> Result<(), RegistryError> {
+    let actions: BTreeMap<&str, &ActionDef> = actions.map(|def| (def.id.as_str(), def)).collect();
+    let mut views_by_id = BTreeMap::new();
+    for def in views {
+        if actions.contains_key(def.id.as_str()) {
+            return Err(RegistryError::DuplicateId(def.id.clone()));
+        }
+        if let Some(param) = def.params.iter().find(|p| p.source != ParamSource::Context) {
+            return Err(RegistryError::ViewParamNotContext {
+                view: def.id.clone(),
+                param: param.name.clone(),
+            });
+        }
+        views_by_id.insert(def.id.as_str(), def);
+    }
+    for def in suggestions {
+        if actions.contains_key(def.id.as_str()) || views_by_id.contains_key(def.id.as_str()) {
+            return Err(RegistryError::DuplicateId(def.id.clone()));
+        }
+        if let SuggestionYield::Actions(ids) = def.yields()?
+            && let Some(unknown) = ids.iter().find(|id| !actions.contains_key(id.as_str()))
+        {
+            return Err(RegistryError::UnknownSuggestionAction {
+                suggestion: def.id.clone(),
+                action: unknown.clone(),
+            });
+        }
+        if let Some(unknown) = def
+            .views
+            .iter()
+            .find(|id| !views_by_id.contains_key(id.as_str()))
+        {
+            return Err(RegistryError::UnknownSuggestionView {
+                suggestion: def.id.clone(),
+                view: unknown.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -687,6 +1024,8 @@ mod tests {
                 spec_version: crate::SPEC_VERSION.to_owned(),
                 blocks: vec![confirm_block()],
                 actions: vec![action("a.b", false)],
+                views: vec![],
+                suggestions: vec![],
                 context_params: [("recordId".to_owned(), "selected_record_id".to_owned())].into(),
             };
             let result = RegistryBuilder::<()>::from_schema(schema)
@@ -747,6 +1086,8 @@ mod tests {
                 spec_version: crate::SPEC_VERSION.to_owned(),
                 blocks: vec![confirm_block()],
                 actions: vec![action("a.b", true)],
+                views: vec![],
+                suggestions: vec![],
                 context_params: std::collections::BTreeMap::from([(
                     "recordId".to_owned(),
                     "selected_record_id".to_owned(),
@@ -873,6 +1214,282 @@ mod tests {
                 .build();
 
             assert!(matches!(result, Err(RegistryError::MissingHandler(id)) if id == "a.b"));
+        }
+    }
+
+    mod views_and_suggestions {
+        use super::*;
+        use crate::schema::RegistrySchema;
+
+        fn note_view(id: &str) -> ViewDef {
+            ViewDef {
+                id: id.to_owned(),
+                description: "The note the user has open".to_owned(),
+                params: vec![ParamSpec {
+                    name: "recordId".to_owned(),
+                    description: String::new(),
+                    ty: ValueType::String,
+                    source: ParamSource::Context,
+                    required: true,
+                }],
+                authz_key: "note.read".to_owned(),
+            }
+        }
+
+        fn value_point(id: &str, views: &[&str]) -> SuggestionDef {
+            SuggestionDef {
+                id: id.to_owned(),
+                description: "Suggest a title".to_owned(),
+                views: views.iter().map(|v| (*v).to_owned()).collect(),
+                value: Some(ValueType::String),
+                actions: None,
+            }
+        }
+
+        fn action_point(id: &str, actions: &[&str]) -> SuggestionDef {
+            SuggestionDef {
+                id: id.to_owned(),
+                description: "Suggest a fix".to_owned(),
+                views: Vec::new(),
+                value: None,
+                actions: Some(actions.iter().map(|a| (*a).to_owned()).collect()),
+            }
+        }
+
+        fn reader() -> impl ViewReader<()> {
+            |_: JsonMap, (): ()| async { Ok(serde_json::json!({ "title": "Weekly notes" })) }
+        }
+
+        fn schema(views: Vec<ViewDef>, suggestions: Vec<SuggestionDef>) -> RegistrySchema {
+            RegistrySchema {
+                schema_uri: None,
+                spec_version: crate::SPEC_VERSION.to_owned(),
+                blocks: vec![confirm_block()],
+                actions: vec![action("a.b", false)],
+                views,
+                suggestions,
+                context_params: BTreeMap::new(),
+            }
+        }
+
+        fn build(
+            views: Vec<ViewDef>,
+            suggestions: Vec<SuggestionDef>,
+            readers: &[&str],
+        ) -> Result<Registry<()>, RegistryError> {
+            readers
+                .iter()
+                .fold(
+                    RegistryBuilder::from_schema(schema(views, suggestions)),
+                    |builder, id| builder.attach_reader(*id, reader()),
+                )
+                .attach("a.b", Arc::new(NoopHandler), None, None)
+                .build()
+        }
+
+        #[test]
+        fn a_document_with_views_and_suggestions_round_trips_through_the_registry() {
+            let document = schema(
+                vec![note_view("note.open")],
+                vec![
+                    value_point("note.title.suggest", &["note.open"]),
+                    action_point("note.fix.suggest", &["a.b"]),
+                ],
+            );
+
+            let registry = build(
+                document.views.clone(),
+                document.suggestions.clone(),
+                &["note.open"],
+            )
+            .expect("valid registry");
+
+            let mut expected = document;
+            // Exported ID-sorted, like actions.
+            expected.suggestions.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(registry.schema(), expected);
+        }
+
+        #[test]
+        fn views_never_appear_in_the_tool_list() {
+            let registry = build(vec![note_view("note.open")], vec![], &["note.open"])
+                .expect("valid registry");
+
+            let names: Vec<String> = registry.tool_defs().into_iter().map(|t| t.name).collect();
+
+            assert_eq!(names, vec!["a.b".to_owned()]);
+        }
+
+        #[test]
+        fn a_programmatic_view_and_suggestion_point_build() {
+            let registry = Registry::<()>::builder()
+                .block(confirm_block())
+                .action(action("a.b", false), Arc::new(NoopHandler), None, None)
+                .view(note_view("note.open"), reader())
+                .suggestion(value_point("note.title.suggest", &["note.open"]))
+                .build()
+                .expect("valid registry");
+
+            assert!(registry.has_views());
+            assert!(registry.suggestion("note.title.suggest").is_some());
+        }
+
+        #[test]
+        fn an_id_shared_by_an_action_and_a_view_fails_build() {
+            let result = build(vec![note_view("a.b")], vec![], &["a.b"]);
+
+            assert!(matches!(result, Err(RegistryError::DuplicateId(id)) if id == "a.b"));
+        }
+
+        #[test]
+        fn an_id_shared_by_a_view_and_a_suggestion_point_fails_build() {
+            let result = build(
+                vec![note_view("note.open")],
+                vec![value_point("note.open", &[])],
+                &["note.open"],
+            );
+
+            assert!(matches!(result, Err(RegistryError::DuplicateId(id)) if id == "note.open"));
+        }
+
+        #[test]
+        fn an_id_shared_by_an_action_and_a_suggestion_point_fails_build() {
+            let result = build(vec![], vec![value_point("a.b", &[])], &[]);
+
+            assert!(matches!(result, Err(RegistryError::DuplicateId(id)) if id == "a.b"));
+        }
+
+        #[test]
+        fn two_suggestion_points_with_one_id_fail_build() {
+            let result = build(
+                vec![],
+                vec![value_point("s.1", &[]), action_point("s.1", &["a.b"])],
+                &[],
+            );
+
+            assert!(matches!(result, Err(RegistryError::DuplicateId(id)) if id == "s.1"));
+        }
+
+        #[test]
+        fn a_view_param_that_is_not_context_sourced_fails_build() {
+            let mut view = note_view("note.open");
+            view.params[0].source = ParamSource::Utterance;
+
+            let result = build(vec![view], vec![], &["note.open"]);
+
+            assert!(matches!(
+                result,
+                Err(RegistryError::ViewParamNotContext { view, param })
+                    if view == "note.open" && param == "recordId"
+            ));
+        }
+
+        #[test]
+        fn a_declared_view_without_a_reader_fails_build() {
+            let result = build(vec![note_view("note.open")], vec![], &[]);
+
+            assert!(matches!(result, Err(RegistryError::UnattachedView(id)) if id == "note.open"));
+        }
+
+        #[test]
+        fn a_reader_for_an_undeclared_view_fails_build() {
+            let result = build(vec![], vec![], &["note.open"]);
+
+            assert!(matches!(result, Err(RegistryError::UnknownReader(id)) if id == "note.open"));
+        }
+
+        #[test]
+        fn a_second_reader_for_one_view_fails_build() {
+            let result = build(
+                vec![note_view("note.open")],
+                vec![],
+                &["note.open", "note.open"],
+            );
+
+            assert!(matches!(result, Err(RegistryError::DuplicateReader(id)) if id == "note.open"));
+        }
+
+        #[test]
+        fn a_suggestion_point_naming_an_unregistered_view_fails_build() {
+            let result = build(vec![], vec![value_point("s.1", &["no.such"])], &[]);
+
+            assert!(matches!(
+                result,
+                Err(RegistryError::UnknownSuggestionView { suggestion, view })
+                    if suggestion == "s.1" && view == "no.such"
+            ));
+        }
+
+        #[test]
+        fn a_suggestion_point_naming_an_unregistered_action_fails_build() {
+            let result = build(vec![], vec![action_point("s.1", &["no.such"])], &[]);
+
+            assert!(matches!(
+                result,
+                Err(RegistryError::UnknownSuggestionAction { suggestion, action })
+                    if suggestion == "s.1" && action == "no.such"
+            ));
+        }
+
+        #[test]
+        fn a_suggestion_point_naming_a_view_as_an_action_fails_build() {
+            let result = build(
+                vec![note_view("note.open")],
+                vec![action_point("s.1", &["note.open"])],
+                &["note.open"],
+            );
+
+            assert!(matches!(
+                result,
+                Err(RegistryError::UnknownSuggestionAction { action, .. }) if action == "note.open"
+            ));
+        }
+
+        #[test]
+        fn a_suggestion_point_with_both_value_and_actions_fails_build() {
+            let mut point = value_point("s.1", &[]);
+            point.actions = Some(vec!["a.b".to_owned()]);
+
+            let result = build(vec![], vec![point], &[]);
+
+            assert!(matches!(result, Err(RegistryError::AmbiguousSuggestion(id)) if id == "s.1"));
+        }
+
+        #[test]
+        fn a_suggestion_point_with_neither_value_nor_actions_fails_build() {
+            let mut point = value_point("s.1", &[]);
+            point.value = None;
+
+            let result = build(vec![], vec![point], &[]);
+
+            assert!(matches!(result, Err(RegistryError::AmbiguousSuggestion(id)) if id == "s.1"));
+        }
+
+        #[test]
+        fn a_suggestion_point_with_an_empty_action_list_fails_build() {
+            let result = build(vec![], vec![action_point("s.1", &[])], &[]);
+
+            assert!(
+                matches!(result, Err(RegistryError::EmptySuggestionActions(id)) if id == "s.1")
+            );
+        }
+
+        #[test]
+        fn tool_defs_for_lists_only_the_named_actions_in_order() {
+            let registry = Registry::<()>::builder()
+                .block(confirm_block())
+                .action(action("a.b", false), Arc::new(NoopHandler), None, None)
+                .action(action("c.d", false), Arc::new(NoopHandler), None, None)
+                .build()
+                .expect("valid registry");
+
+            let names: Vec<String> = registry
+                .tool_defs_for(&["c.d".to_owned(), "no.such".to_owned()])
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+
+            assert_eq!(names, vec!["c.d".to_owned()]);
         }
     }
 

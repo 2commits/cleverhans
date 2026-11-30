@@ -270,6 +270,7 @@ impl AgentSection {
                 .max_validation_retries
                 .unwrap_or(defaults.max_validation_retries),
             describe_context: self.describe_context.unwrap_or(defaults.describe_context),
+            ..defaults
         }
     }
 }

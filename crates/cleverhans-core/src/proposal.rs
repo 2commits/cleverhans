@@ -241,6 +241,7 @@ mod tests {
             preview: None,
             context_seq: 0,
             turn_msg_id: None,
+            request_id: None,
         }
     }
 

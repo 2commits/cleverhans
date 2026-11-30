@@ -63,7 +63,8 @@ pub fn build_llm(spec: LlmSpec) -> Result<Arc<dyn LlmProvider>, FfiError> {
 }
 
 /// Parses the host-facing agent-config document (`app_instructions`,
-/// `max_validation_retries`, `describe_context`), filling unset fields from
+/// `max_validation_retries`, `describe_context`, `max_views_per_turn`,
+/// `max_view_bytes`), filling unset fields from
 /// [`AgentConfig::default`]. One definition for every binding — a knob added
 /// here is a knob added everywhere.
 ///
@@ -77,6 +78,8 @@ pub fn parse_agent_config(json: &str) -> Result<AgentConfig, serde_json::Error> 
         app_instructions: Option<String>,
         max_validation_retries: Option<u8>,
         describe_context: Option<bool>,
+        max_views_per_turn: Option<usize>,
+        max_view_bytes: Option<usize>,
     }
     let doc: ConfigDoc = serde_json::from_str(json)?;
     let defaults = AgentConfig::default();
@@ -86,6 +89,10 @@ pub fn parse_agent_config(json: &str) -> Result<AgentConfig, serde_json::Error> 
             .max_validation_retries
             .unwrap_or(defaults.max_validation_retries),
         describe_context: doc.describe_context.unwrap_or(defaults.describe_context),
+        max_views_per_turn: doc
+            .max_views_per_turn
+            .unwrap_or(defaults.max_views_per_turn),
+        max_view_bytes: doc.max_view_bytes.unwrap_or(defaults.max_view_bytes),
     })
 }
 
@@ -122,15 +129,27 @@ pub fn generate_types(schema_json: &str, target: &str) -> Result<String, String>
 /// callbacks, validating coverage with errors that name the offending
 /// callback before the builder's own invariants run.
 ///
+/// Suggestion points (spec §4.5) are supported. Views (spec §4.4) are not
+/// yet: the bindings have no reader callback, so a document that declares
+/// a view is refused rather than built without readers.
+///
 /// # Errors
 ///
-/// [`FfiError::Registry`] naming the offending action or map key.
+/// [`FfiError::Registry`] naming the offending action or map key, or the
+/// first declared view.
 pub fn assemble_registry(
     schema: RegistrySchema,
     mut handlers: HashMap<String, Arc<dyn ActionHandler<FfiPrincipal>>>,
     mut dry_runs: HashMap<String, Arc<dyn DryRunHandler<FfiPrincipal>>>,
     mut slot_builders: HashMap<String, Arc<dyn SlotBuilder>>,
 ) -> Result<Registry<FfiPrincipal>, FfiError> {
+    if let Some(view) = schema.views.first() {
+        return Err(FfiError::Registry(format!(
+            "the registry declares view `{}`, but view readers are not available \
+             in this binding yet; remove the views from the document",
+            view.id
+        )));
+    }
     let mut builder = RegistryBuilder::from_schema(schema.clone());
     for def in &schema.actions {
         let handler = handlers.remove(&def.id).ok_or_else(|| {
@@ -388,6 +407,110 @@ mod tests {
             missing_dry_run.to_string().contains("dry_run"),
             "got {missing_dry_run}"
         );
+    }
+
+    #[test]
+    fn a_registry_that_declares_views_is_refused() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&schema_json(true)).expect("valid JSON");
+        document["views"] = json!([{
+            "id": "record.summary",
+            "description": "The selected record",
+            "authz_key": "record.read"
+        }]);
+        let schema = RegistrySchema::from_json(&document.to_string()).expect("valid schema");
+
+        let error = assemble_registry(
+            schema,
+            HashMap::from([(
+                "record.touch".to_owned(),
+                Arc::new(Ok200) as Arc<dyn ActionHandler<FfiPrincipal>>,
+            )]),
+            HashMap::from([(
+                "record.touch".to_owned(),
+                Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
+            )]),
+            HashMap::new(),
+        )
+        .err()
+        .expect("views must be refused");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("record.summary") && message.contains("not available in this binding"),
+            "got {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_suggestion_point_without_views_works_through_the_binding() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&schema_json(true)).expect("valid JSON");
+        document["suggestions"] = json!([{
+            "id": "record.label.suggest",
+            "description": "Suggest a label for the selected record",
+            "value": "string"
+        }]);
+        let schema = RegistrySchema::from_json(&document.to_string()).expect("valid schema");
+        let registry = assemble_registry(
+            schema.clone(),
+            HashMap::from([(
+                "record.touch".to_owned(),
+                Arc::new(Ok200) as Arc<dyn ActionHandler<FfiPrincipal>>,
+            )]),
+            HashMap::from([(
+                "record.touch".to_owned(),
+                Arc::new(OnePreview) as Arc<dyn DryRunHandler<FfiPrincipal>>,
+            )]),
+            HashMap::new(),
+        )
+        .expect("registry assembles");
+        let llm = build_llm(LlmSpec::Scripted {
+            script: vec![vec![LlmItem::ToolCall {
+                name: "record.label.suggest".to_owned(),
+                arguments: cleverhans_core::slots! { "value": "Urgent" },
+            }]],
+        })
+        .expect("scripted llm");
+        let agent = Agent::new(
+            Arc::new(registry),
+            llm,
+            Arc::new(AllowAll),
+            Arc::new(schema.context_resolver().expect("mapped context params")),
+        );
+        let mut pump = FramePump::new(json!({"user_id": "alex"}));
+        let mut out = Vec::new();
+        for frame in [
+            json!({"type": "init", "spec_version": "0.1",
+                   "context": {"route": "/records/r-1", "selected_record_id": "r-1"}}),
+            json!({"type": "request_suggestion", "suggestion_id": "record.label.suggest",
+                   "request_id": "rq-1"}),
+        ] {
+            pump.handle_frame(&agent, &frame.to_string(), &mut |json: String| {
+                out.push(serde_json::from_str::<serde_json::Value>(&json).expect("JSON"));
+                true
+            })
+            .await;
+        }
+
+        assert_eq!(
+            out,
+            vec![json!({
+                "type": "suggestion_result", "request_id": "rq-1",
+                "suggestion_id": "record.label.suggest", "status": "suggested",
+                "value": "Urgent", "proposal_ids": [], "note": null
+            })]
+        );
+    }
+
+    #[test]
+    fn the_agent_config_accepts_the_view_bounds() {
+        let config = parse_agent_config(r#"{"max_views_per_turn": 3, "max_view_bytes": 4096}"#)
+            .expect("valid config");
+
+        assert_eq!(config.max_views_per_turn, 3);
+        assert_eq!(config.max_view_bytes, 4096);
+        assert!(parse_agent_config(r#"{"max_views": 3}"#).is_err());
     }
 
     #[test]

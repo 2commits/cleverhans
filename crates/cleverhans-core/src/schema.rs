@@ -1,9 +1,10 @@
 //! Declarative registry document (spec §4, non-normative serialization).
 //!
-//! The wire-visible registry data — everything except handlers — can be
-//! authored as a versioned JSON document. The app loads it, attaches
-//! handlers by action ID ([`crate::registry::RegistryBuilder::attach`]),
-//! and builds; the same document is the codegen input and the interchange
+//! The wire-visible registry data — everything except handlers and view
+//! readers — can be authored as a versioned JSON document. The app loads
+//! it, attaches handlers by action ID
+//! ([`crate::registry::RegistryBuilder::attach`]) and readers by view ID
+//! ([`crate::registry::RegistryBuilder::attach_reader`]), and builds; the same document is the codegen input and the interchange
 //! format for conformance fixtures and non-Rust registry authors.
 
 use std::collections::BTreeMap;
@@ -11,7 +12,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::Context;
-use crate::registry::{ActionDef, BlockDef, ParamSpec};
+use crate::error::RegistryError;
+use crate::registry::{ActionDef, BlockDef, ParamSource, ParamSpec, SuggestionDef, ViewDef};
 use crate::seams::ContextParamResolver;
 
 /// A versioned, serializable registry document.
@@ -38,6 +40,16 @@ pub struct RegistrySchema {
     pub blocks: Vec<BlockDef>,
     /// Registered action definitions.
     pub actions: Vec<ActionDef>,
+    /// Registered views (spec §4.4). Each needs a reader attached
+    /// ([`crate::registry::RegistryBuilder::attach_reader`]) before the
+    /// registry builds. Omitted from the document when empty, so a document
+    /// without views exports as it was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewDef>,
+    /// Registered suggestion points (spec §4.5). Omitted from the document
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<SuggestionDef>,
     /// Declarative context-param filling: param name → context path, one of
     /// `route`, `selected_record_id`, `view_type`, `params.<key>`, or
     /// `extensions.<key>`. The `<key>` part is a single **literal** map key
@@ -80,17 +92,23 @@ pub enum SchemaError {
     /// A context-sourced param has no `context_params` mapping — caught when
     /// the app opts into [`RegistrySchema::context_resolver`], so the gap
     /// surfaces at startup instead of as an unresolvable param on every
-    /// proposal of that action.
+    /// proposal of that action or every read of that view.
     #[error(
-        "action `{action}` param `{param}` is context-sourced but has no \
-         context_params mapping"
+        "`{id}` param `{param}` is context-sourced but has no context_params \
+         mapping"
     )]
     UnmappedContextParam {
-        /// The action whose param cannot be filled.
-        action: String,
+        /// The action or view whose param cannot be filled.
+        id: String,
         /// The unmapped context-sourced param.
         param: String,
     },
+    /// A suggestion point breaks a rule the registry schema also states:
+    /// it sets both or neither of `value` and `actions`
+    /// ([`RegistryError::AmbiguousSuggestion`]), or an empty `actions` list
+    /// ([`RegistryError::EmptySuggestionActions`]).
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
 }
 
 /// The path grammar [`MappedContextResolver`] resolves: one of the fixed
@@ -113,7 +131,14 @@ impl RegistrySchema {
     ///
     /// [`SchemaError::Parse`] on malformed JSON or unknown fields;
     /// [`SchemaError::UnsupportedVersion`] when `spec_version` does not
-    /// match this crate's major.minor prefix.
+    /// match this crate's major.minor prefix;
+    /// [`SchemaError::InvalidContextPath`] for a `context_params` path
+    /// outside the grammar; [`SchemaError::Registry`] for a suggestion point
+    /// that does not set exactly one of `value` and a non-empty `actions`.
+    ///
+    /// Rules that need the whole contract (one ID namespace, references to
+    /// registered views, actions and blocks, attached handlers and readers)
+    /// are checked by [`crate::registry::RegistryBuilder::build`].
     pub fn from_json(json: &str) -> Result<Self, SchemaError> {
         let schema: Self = serde_json::from_str(json)?;
         if !crate::spec_version_compatible(&schema.spec_version) {
@@ -130,6 +155,9 @@ impl RegistrySchema {
                 });
             }
         }
+        for suggestion in &schema.suggestions {
+            suggestion.yields()?;
+        }
         Ok(schema)
     }
 
@@ -143,22 +171,27 @@ impl RegistrySchema {
 
     /// A [`ContextParamResolver`] over this document's `context_params`
     /// mapping, checked for coverage: every context-sourced param of every
-    /// action must have a mapping, since the mapped resolver is the only
-    /// thing that will ever fill them. Apps with richer needs implement
-    /// [`ContextParamResolver`] themselves and never call this.
+    /// action and every view must have a mapping, since the mapped resolver
+    /// is the only thing that will ever fill them. Apps with richer needs
+    /// implement [`ContextParamResolver`] themselves and never call this.
     ///
     /// # Errors
     ///
     /// [`SchemaError::UnmappedContextParam`] naming the first uncovered
     /// param.
     pub fn context_resolver(&self) -> Result<MappedContextResolver, SchemaError> {
-        for action in &self.actions {
-            for param in &action.params {
-                if param.source == crate::registry::ParamSource::Context
+        let actions = self
+            .actions
+            .iter()
+            .map(|action| (&action.id, &action.params));
+        let views = self.views.iter().map(|view| (&view.id, &view.params));
+        for (id, params) in actions.chain(views) {
+            for param in params {
+                if param.source == ParamSource::Context
                     && !self.context_params.contains_key(&param.name)
                 {
                     return Err(SchemaError::UnmappedContextParam {
-                        action: action.id.clone(),
+                        id: id.clone(),
                         param: param.name.clone(),
                     });
                 }
@@ -212,7 +245,7 @@ impl ContextParamResolver for MappedContextResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{ParamSource, ValueType};
+    use crate::registry::ValueType;
 
     fn document() -> String {
         serde_json::json!({
@@ -346,6 +379,125 @@ mod tests {
         }
     }
 
+    mod views_and_suggestions {
+        use super::*;
+        use crate::error::RegistryError;
+
+        fn with(extra: serde_json::Value) -> String {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&document()).expect("base document");
+            for (key, value) in extra.as_object().expect("object") {
+                doc[key] = value.clone();
+            }
+            doc.to_string()
+        }
+
+        fn view() -> serde_json::Value {
+            serde_json::json!({
+                "id": "record.summary",
+                "description": "The selected record",
+                "params": [{ "name": "recordId", "type": "string",
+                             "source": "context", "required": true }],
+                "authz_key": "record.read"
+            })
+        }
+
+        #[test]
+        fn a_document_without_views_or_suggestions_writes_neither_key() {
+            let schema = RegistrySchema::from_json(&document()).expect("valid document");
+            let json = schema.to_json_pretty();
+
+            assert!(!json.contains("\"views\"") && !json.contains("\"suggestions\""));
+        }
+
+        #[test]
+        fn views_and_suggestions_round_trip_through_json() {
+            let doc = with(serde_json::json!({
+                "views": [view()],
+                "suggestions": [
+                    { "id": "record.title.suggest", "description": "Suggest a title",
+                      "views": ["record.summary"], "value": "string" },
+                    { "id": "record.fix.suggest", "description": "Suggest a fix",
+                      "actions": ["record.remove"] }
+                ]
+            }));
+
+            let schema = RegistrySchema::from_json(&doc).expect("valid document");
+            let reparsed = RegistrySchema::from_json(&schema.to_json_pretty()).expect("canonical");
+
+            assert_eq!(schema, reparsed);
+            assert_eq!(schema.views.len(), 1);
+            assert_eq!(schema.suggestions.len(), 2);
+        }
+
+        #[test]
+        fn a_suggestion_point_with_both_value_and_actions_does_not_load() {
+            let doc = with(serde_json::json!({ "suggestions": [
+                { "id": "s.1", "description": "d", "value": "string",
+                  "actions": ["record.remove"] }
+            ]}));
+
+            assert!(matches!(
+                RegistrySchema::from_json(&doc),
+                Err(SchemaError::Registry(RegistryError::AmbiguousSuggestion(id))) if id == "s.1"
+            ));
+        }
+
+        #[test]
+        fn a_suggestion_point_with_neither_value_nor_actions_does_not_load() {
+            let doc = with(serde_json::json!({ "suggestions": [
+                { "id": "s.1", "description": "d" }
+            ]}));
+
+            assert!(matches!(
+                RegistrySchema::from_json(&doc),
+                Err(SchemaError::Registry(RegistryError::AmbiguousSuggestion(id))) if id == "s.1"
+            ));
+        }
+
+        #[test]
+        fn a_suggestion_point_with_an_empty_action_list_does_not_load() {
+            let doc = with(serde_json::json!({ "suggestions": [
+                { "id": "s.1", "description": "d", "actions": [] }
+            ]}));
+
+            assert!(matches!(
+                RegistrySchema::from_json(&doc),
+                Err(SchemaError::Registry(RegistryError::EmptySuggestionActions(id)))
+                    if id == "s.1"
+            ));
+        }
+
+        #[test]
+        fn a_null_value_does_not_load() {
+            let doc = with(serde_json::json!({ "suggestions": [
+                { "id": "s.1", "description": "d", "value": null, "actions": ["record.remove"] }
+            ]}));
+
+            assert!(matches!(
+                RegistrySchema::from_json(&doc),
+                Err(SchemaError::Parse(_))
+            ));
+        }
+
+        #[test]
+        fn the_checked_resolver_covers_view_params() {
+            let mut schema =
+                RegistrySchema::from_json(&with(serde_json::json!({ "views": [view()] })))
+                    .expect("valid document");
+            schema.actions.clear();
+            assert!(schema.context_resolver().is_ok());
+
+            schema.context_params.clear();
+
+            assert!(matches!(
+                schema.context_resolver(),
+                Err(SchemaError::UnmappedContextParam { id, param })
+                    if id == "record.summary" && param == "recordId"
+            ));
+        }
+    }
+
     mod checked_resolver {
         use super::*;
 
@@ -363,8 +515,8 @@ mod tests {
 
             assert!(matches!(
                 schema.context_resolver(),
-                Err(SchemaError::UnmappedContextParam { action, param })
-                    if action == "record.remove" && param == "recordId"
+                Err(SchemaError::UnmappedContextParam { id, param })
+                    if id == "record.remove" && param == "recordId"
             ));
         }
     }
@@ -398,6 +550,7 @@ mod tests {
                 selected_record_id: Some("r-1".to_owned()),
                 view_type: None,
                 extensions: crate::slots! { "tenant": "acme" },
+                views: Vec::new(),
             }
         }
 

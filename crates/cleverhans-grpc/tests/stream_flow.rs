@@ -166,6 +166,7 @@ fn pb_init() -> pb::ClientEvent {
                 selected_record_id: Some("tx_581".to_owned()),
                 view_type: Some("detail".to_owned()),
                 extensions: None,
+                views: vec![],
             }),
         })),
     }
@@ -298,4 +299,33 @@ async fn an_empty_event_is_ignored_and_does_not_count_as_the_first_message() {
         matches!(&events[..], [pb::server_event::Event::ActionProposal(_)]),
         "got {events:?}"
     );
+}
+
+#[tokio::test]
+async fn a_suggestion_request_is_answered_with_one_suggestion_result_on_the_wire() {
+    let events = drive(vec![
+        pb_init(),
+        pb::ClientEvent {
+            event: Some(pb::client_event::Event::RequestSuggestion(
+                pb::RequestSuggestion {
+                    suggestion_id: "no.such.point".to_owned(),
+                    request_id: "rq-1".to_owned(),
+                },
+            )),
+        },
+    ])
+    .await;
+
+    let [pb::server_event::Event::SuggestionResult(result)] = &events[..] else {
+        panic!("expected one suggestion result, got {events:?}");
+    };
+    assert_eq!(
+        (
+            result.request_id.as_str(),
+            result.suggestion_id.as_str(),
+            result.status.as_str(),
+        ),
+        ("rq-1", "no.such.point", "failed")
+    );
+    assert!(result.value.is_none() && result.proposal_ids.is_empty());
 }

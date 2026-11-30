@@ -20,7 +20,7 @@ info:
     the wire version (`Init.spec_version`, SPEC.md §13).
 
     The document is written from the point of view of the **app frontend**:
-    it sends the five `ClientEvent` messages and receives the four
+    it sends the six `ClientEvent` messages and receives the five
     `ServerEvent` messages. The agent does the mirror image.
 
     ## Connection and authentication
@@ -114,7 +114,15 @@ info:
     5. **Turns.** `UserMessage` starts a model turn: zero or more
        `ChatMessage` segments (streamed as `done: false` fragments, closed
        by one authoritative `done: true` message) and `ActionProposal`
-       messages, or an `Error` `llm_error`. `ConfirmAction` and
+       messages, or an `Error` `llm_error`. The views the current context
+       names in `views` are read for the turn and shown to the model
+       (SPEC.md §4.4); nothing about a read is sent to the frontend.
+       `RequestSuggestion` starts a suggestion turn (SPEC.md §4.5, §5): zero
+       or more `ActionProposal` messages that carry its `request_id`, then
+       exactly one `SuggestionResult`, always the last message of the
+       request. A suggestion turn sends no `ChatMessage` and no `Error`; a
+       problem with the request, an unknown `suggestion_id` included, is
+       reported in the `SuggestionResult` (SPEC.md §6.3). `ConfirmAction` and
        `RejectAction` are answered with one `ProposalStateChanged` or one
        `Error`. `ContextUpdate` is answered with nothing, or with one
        `ProposalStateChanged` `expired` per pending proposal when the
@@ -143,7 +151,9 @@ info:
     reported to the optional `onTransportError` callback and skipped; it
     does not end the session. The session ignores a `ServerEvent` whose
     `type` it does not know, and treats an unknown proposal `state` as
-    terminal (SPEC.md §11). Given `protocols`, the transport offers
+    terminal (SPEC.md §11). `AgentSession` does not send
+    `RequestSuggestion` or `Context.views` yet, and ignores
+    `SuggestionResult`. Given `protocols`, the transport offers
     `cleverhans.v0.1` first and the caller's values after it (see
     Subprotocol); without, it offers none.
   license:
@@ -198,6 +208,8 @@ channels:
         $ref: '#/components/messages/ConfirmAction'
       RejectAction:
         $ref: '#/components/messages/RejectAction'
+      RequestSuggestion:
+        $ref: '#/components/messages/RequestSuggestion'
       ChatMessage:
         $ref: '#/components/messages/ChatMessage'
       ActionProposal:
@@ -206,6 +218,8 @@ channels:
         $ref: '#/components/messages/ProposalStateChanged'
       Error:
         $ref: '#/components/messages/Error'
+      SuggestionResult:
+        $ref: '#/components/messages/SuggestionResult'
     bindings:
       ws:
         method: GET
@@ -240,6 +254,7 @@ operations:
       - $ref: '#/channels/session/messages/UserMessage'
       - $ref: '#/channels/session/messages/ConfirmAction'
       - $ref: '#/channels/session/messages/RejectAction'
+      - $ref: '#/channels/session/messages/RequestSuggestion'
   receiveServerEvent:
     action: receive
     channel:
@@ -254,6 +269,7 @@ operations:
       - $ref: '#/channels/session/messages/ActionProposal'
       - $ref: '#/channels/session/messages/ProposalStateChanged'
       - $ref: '#/channels/session/messages/Error'
+      - $ref: '#/channels/session/messages/SuggestionResult'
 
 components:
   messages:
@@ -284,6 +300,17 @@ components:
               route: /transactions/tx_581
               selected_record_id: tx_581
               view_type: detail
+        - name: with-views
+          summary: Open a session on a time entry, naming the view a chat turn reads.
+          payload:
+            type: init
+            spec_version: 0.1.0-draft
+            context:
+              route: /entries/e_12
+              selected_record_id: e_12
+              view_type: detail
+              views:
+                - entry.detail
         - name: minimal
           summary: Only the required fields.
           payload:
@@ -317,6 +344,31 @@ components:
             context_seq: 8
             context:
               route: /transactions
+
+    RequestSuggestion:
+      name: RequestSuggestion
+      title: RequestSuggestion
+      summary: Asks for a suggestion at a registered suggestion point (SPEC.md §4.5).
+      description: |
+        Starts a suggestion turn without a user utterance. The point's
+        description is the instruction to the model, its views are read for
+        the turn, and the chat history is not shown. Answered with zero or
+        more `ActionProposal` messages that carry this `request_id` (at a
+        point that yields proposals), then exactly one `SuggestionResult`
+        with the same `request_id` and `suggestion_id`, always last. The
+        frontend chooses `request_id`, unique within the session.
+      contentType: application/json
+      payload:
+        schemaFormat: application/schema+json;version=2020-12
+        schema:
+          $ref: './schemas/client-event.json#/$defs/RequestSuggestion'
+      examples:
+        - name: suggest-comment
+          summary: The user presses "suggest" in the comment field of a time entry.
+          payload:
+            type: request_suggestion
+            suggestion_id: entry.comment.suggest
+            request_id: rq_1
 
     UserMessage:
       name: UserMessage
@@ -428,7 +480,9 @@ components:
         The proposal fields sit beside `type`. The reference agent numbers
         `proposal_id`s `prop-1`, `prop-2`, … per session; clients treat them
         as opaque. It writes `preview` and `turn_msg_id` as `null` when they
-        are empty.
+        are empty. A proposal a `RequestSuggestion` produced carries its
+        `request_id`, so the frontend can show it at the suggestion point; a
+        chat turn's proposal has no `request_id` field.
       contentType: application/json
       payload:
         schemaFormat: application/schema+json;version=2020-12
@@ -455,6 +509,21 @@ components:
               extensions: {}
             context_seq: 0
             turn_msg_id: null
+        - name: from-a-suggestion
+          summary: A proposal produced by a RequestSuggestion.
+          payload:
+            type: action_proposal
+            proposal_id: prop-2
+            action_id: entry.split
+            params:
+              entryId: e_12
+            block_type: confirm
+            slots:
+              title: Split the entry
+            preview: null
+            context_seq: 3
+            turn_msg_id: null
+            request_id: rq_2
 
     ProposalStateChanged:
       name: ProposalStateChanged
@@ -510,7 +579,7 @@ components:
         | `init_required` | `false` | binding | The first decoded message is not `Init`. The session ends. |
         | `unsupported_spec_version` | `false` | agent | `Init.spec_version` does not match the server's major.minor. The session ends. |
         | `stale_context` | `true` | agent | `ContextUpdate.context_seq` is not greater than the last one the session applied; the update is not applied. |
-        | `llm_error` | `true` | agent | The model provider failed during a `UserMessage` turn. An open text segment is closed with its `done: true` message first. |
+        | `llm_error` | `true` | agent | The model provider failed during a `UserMessage` turn. An open text segment is closed with its `done: true` message first. (A `RequestSuggestion` reports a provider failure in its `SuggestionResult`, never as an `Error`.) |
         | `unknown_proposal` | `true` | agent | `ConfirmAction` names a proposal this session does not know. |
         | `invalid_reject` | `true` | agent | `RejectAction` names an unknown proposal or one no longer pending. |
         | `encode_failed` | `false` | binding | Defensive fallback if an outbound event cannot be serialized; the session then ends. The envelope types always serialize, so it is not expected on the wire. |
@@ -543,3 +612,64 @@ components:
             code: stale_context
             message: context_seq 8 is not greater than the last applied 8
             recoverable: true
+
+    SuggestionResult:
+      name: SuggestionResult
+      title: SuggestionResult
+      summary: Closes a RequestSuggestion (SPEC.md §6.3).
+      description: |
+        Exactly one per `RequestSuggestion`, always the last message the
+        request produces, with its `request_id` and `suggestion_id`.
+        `status` is a plain string: `suggested` (a validated `value` at a
+        value point, or the `proposal_ids` of the proposals sent before it
+        at an action point), `none` (nothing to suggest, or nothing passed
+        validation; `note` may hold the model's words) or `failed` (an
+        unregistered `suggestion_id`, or the model could not be reached;
+        `note` says why). A frontend treats a status it does not know as
+        `none`. The reference agent omits `value` when there is none and
+        writes `note` as `null` when it is empty. The value is never applied
+        by the agent: the frontend shows it and the user decides.
+      contentType: application/json
+      payload:
+        schemaFormat: application/schema+json;version=2020-12
+        schema:
+          $ref: './schemas/server-event.json#/$defs/SuggestionResult'
+      examples:
+        - name: suggested-value
+          summary: A value point returns a draft comment.
+          payload:
+            type: suggestion_result
+            request_id: rq_1
+            suggestion_id: entry.comment.suggest
+            status: suggested
+            value: Sprint review and planning
+            proposal_ids: []
+            note: null
+        - name: suggested-proposals
+          summary: An action point produced one proposal, sent before this message.
+          payload:
+            type: suggestion_result
+            request_id: rq_2
+            suggestion_id: week.review.suggest
+            status: suggested
+            proposal_ids:
+              - prop-2
+            note: null
+        - name: none
+          summary: The model had nothing to suggest.
+          payload:
+            type: suggestion_result
+            request_id: rq_3
+            suggestion_id: entry.comment.suggest
+            status: none
+            proposal_ids: []
+            note: The entry has no project yet, so there is nothing to base a comment on.
+        - name: failed
+          summary: The suggestion point is not registered.
+          payload:
+            type: suggestion_result
+            request_id: rq_4
+            suggestion_id: entry.title.suggest
+            status: failed
+            proposal_ids: []
+            note: '`entry.title.suggest` is not a registered suggestion point'

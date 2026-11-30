@@ -26,7 +26,9 @@ export type {
   Init,
   ProposalStateChanged,
   RejectAction,
+  RequestSuggestion,
   ServerEvent,
+  SuggestionResult,
   UserMessage,
 } from "./generated/envelope";
 

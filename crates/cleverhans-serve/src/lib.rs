@@ -74,6 +74,15 @@ pub fn build_app(
     // only happens when the metrics layer is installed.
     let llm: Arc<dyn LlmProvider> = Arc::new(crate::telemetry::InstrumentedLlm::new(llm));
 
+    // View reads have no webhook in the host contract yet (spec §14), so a
+    // registry that declares views cannot be served without readers.
+    if let Some(view) = schema.views.first() {
+        return Err(BuildError::Registry(format!(
+            "the registry declares view `{}`, but view readers are not available in \
+             the standalone service yet; remove the views from the document",
+            view.id
+        )));
+    }
     let mut builder = RegistryBuilder::from_schema(schema.clone());
     for def in &schema.actions {
         let action = resolved.actions.get(&def.id).ok_or_else(|| {

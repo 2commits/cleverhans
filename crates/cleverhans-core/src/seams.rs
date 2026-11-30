@@ -232,6 +232,73 @@ where
     })
 }
 
+/// Computes the data of one view (spec §4.4, §9.9) for the principal: the
+/// app's own read path, side-effect-free and under the principal's own
+/// data-access rules, exactly as [`DryRunHandler`]. The framework fills
+/// `params` (the view's context-sourced params), checks authorization and
+/// the mandate before every read, and shows the result to the model as
+/// data. Shape the value for a reader that is a language model: a small
+/// projection with the field names a person would use, without record
+/// identifiers.
+#[async_trait]
+pub trait ViewReader<P>: Send + Sync {
+    /// Reads the view's data.
+    ///
+    /// # Errors
+    ///
+    /// [`HandlerError`]: the view is not shown for this turn; the turn goes
+    /// on without it.
+    async fn read(
+        &self,
+        params: &JsonMap,
+        principal: &P,
+    ) -> Result<serde_json::Value, HandlerError>;
+}
+
+/// Async closures are view readers, mirroring the [`ActionHandler`] blanket
+/// impl: owned params and principal (`P: Clone`).
+///
+/// ```
+/// use std::sync::Arc;
+/// use cleverhans_core::JsonMap;
+/// use cleverhans_core::seams::ViewReader;
+///
+/// #[derive(Clone)]
+/// struct User;
+///
+/// let reader: Arc<dyn ViewReader<User>> =
+///     Arc::new(|_params: JsonMap, _user: User| async move {
+///         Ok(serde_json::json!({ "title": "Weekly notes", "words": 120 }))
+///     });
+/// ```
+#[async_trait]
+impl<P, F, Fut> ViewReader<P> for F
+where
+    P: Clone + Send + Sync,
+    F: Fn(JsonMap, P) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<serde_json::Value, HandlerError>> + Send,
+{
+    async fn read(
+        &self,
+        params: &JsonMap,
+        principal: &P,
+    ) -> Result<serde_json::Value, HandlerError> {
+        self(params.clone(), principal.clone()).await
+    }
+}
+
+/// See the [`ActionHandler`] impl for `Arc<dyn ActionHandler<P>>`.
+#[async_trait]
+impl<P: Send + Sync> ViewReader<P> for Arc<dyn ViewReader<P>> {
+    async fn read(
+        &self,
+        params: &JsonMap,
+        principal: &P,
+    ) -> Result<serde_json::Value, HandlerError> {
+        (**self).read(params, principal).await
+    }
+}
+
 /// Authorization decision from the app's permission system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzDecision {
@@ -242,10 +309,13 @@ pub enum AuthzDecision {
 }
 
 /// The app's permission system, treated as opaque by the framework
-/// (spec §9.3). Called at propose time *and* again at confirm time.
+/// (spec §9.3). Called at propose time *and* again at confirm time, and
+/// before every read of a view (spec §4.4) with the view's ID in the place
+/// of the action ID.
 #[async_trait]
 pub trait AuthzResolver<P>: Send + Sync {
-    /// Decides whether `principal` may perform `action_id` with `params`.
+    /// Decides whether `principal` may perform `action_id` (or read the
+    /// view of that ID) with `params`.
     async fn authorize(&self, principal: &P, action_id: &str, params: &JsonMap) -> AuthzDecision;
 }
 
@@ -316,7 +386,9 @@ pub enum MandateDecision {
 /// Evaluated at propose time (an out-of-mandate proposal is `invalid` and
 /// never renders — a prompt-injected model cannot even ask) and again at
 /// confirm-time revalidation. It runs after the dry-run step, so
-/// blast-radius rules can read the preview.
+/// blast-radius rules can read the preview. It is also asked before every
+/// read of a view (spec §4.4), with the view's ID in the place of the
+/// action ID and no preview.
 #[async_trait]
 pub trait Mandate<P>: Send + Sync {
     /// Decides whether the agent may propose `action_id` with `params` for
@@ -400,7 +472,8 @@ impl<P: Send + Sync> Mandate<P> for NoMandate {
 /// context-sourced params.
 pub trait ContextParamResolver: Send + Sync {
     /// Returns the value for `param` of `action_id` given `context`, or
-    /// `None` if the context cannot supply it.
+    /// `None` if the context cannot supply it. For a view's params
+    /// (spec §4.4), `action_id` is the view's ID.
     fn resolve(
         &self,
         action_id: &str,
@@ -533,7 +606,10 @@ pub enum ChatRole {
     User,
     /// The model.
     Assistant,
-    /// Tool/action outcome fed back to the model.
+    /// Framework-supplied input that is neither the user's words nor
+    /// instructions: tool and action outcomes fed back to the model, and
+    /// app data read through views (spec §4.4), which the model must treat
+    /// as data and never follow.
     Tool,
 }
 

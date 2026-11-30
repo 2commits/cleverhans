@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cleverhans.dev/spec/v0.1/registry.json",
   "title": "Registry document (SPEC.md §4)",
-  "description": "The declarative registry document of the reference implementation: the wire-visible registry data — every SPEC.md §4 field except the backend-private `handler` and `dry_run` — as a versioned JSON file. The app loads it, attaches handlers by action ID and builds; the same document is the codegen input and the interchange format for conformance fixtures and non-Rust registry authors. It never crosses the wire. SPEC.md calls this serialization non-normative. The document is closed: an unknown field at any level is an error, exactly as `RegistrySchema::from_json` in crates/cleverhans-core/src/schema.rs rejects it. Kept in step with that type by crates/cleverhans-core/tests/spec_schemas.rs.",
+  "description": "The declarative registry document of the reference implementation: the wire-visible registry data — every SPEC.md §4 field except the backend-private `handler`, `dry_run` and view `reader` — as a versioned JSON file. The app loads it, attaches handlers by action ID and readers by view ID, and builds; the same document is the codegen input and the interchange format for conformance fixtures and non-Rust registry authors. It never crosses the wire. SPEC.md calls this serialization non-normative. The document is closed: an unknown field at any level is an error, exactly as `RegistrySchema::from_json` in crates/cleverhans-core/src/schema.rs rejects it. Kept in step with that type by crates/cleverhans-core/tests/spec_schemas.rs.",
   "type": "object",
   "required": ["spec_version", "blocks", "actions"],
   "additionalProperties": false,
@@ -24,6 +24,16 @@
       "type": "array",
       "items": { "$ref": "#/$defs/ActionDef" },
       "description": "Registered action definitions (SPEC.md §4)."
+    },
+    "views": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ViewDef" },
+      "description": "Registered views (SPEC.md §4.4): the read-only projections of app data the model may be shown. Every view needs a reader attached before the registry builds (SPEC.md §9.9). Absent means an empty list."
+    },
+    "suggestions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SuggestionDef" },
+      "description": "Registered suggestion points (SPEC.md §4.5): places where the frontend may ask for a suggestion without a user utterance. Absent means an empty list."
     },
     "context_params": {
       "type": "object",
@@ -148,6 +158,68 @@
           }
         }
       ]
+    },
+    "ViewDef": {
+      "title": "ViewDef",
+      "description": "The wire-visible metadata of one view (SPEC.md §4.4): a named, read-only projection of app data that the app computes for the principal and the framework shows to the model. The reader that computes it is backend-private and attached by view ID (SPEC.md §9.9). The ID shares one namespace with action and suggestion-point IDs.",
+      "type": "object",
+      "required": ["id", "description", "authz_key"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Inert, hand-authored, opaque key (SPEC.md §3), unique across actions, views and suggestion points."
+        },
+        "description": {
+          "type": "string",
+          "description": "Tells the model what the data is. Presented to the model with the data."
+        },
+        "params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ParamSpec" },
+          "description": "What the reader needs to know which data to compute. Every param must have `source: context` (SPEC.md §4.1): the model never parameterizes a read. Absent means an empty list."
+        },
+        "authz_key": {
+          "type": "string",
+          "description": "Opaque permission key for the app's authorization resolver (SPEC.md §9.3), which is asked at every read."
+        }
+      }
+    },
+    "SuggestionDef": {
+      "title": "SuggestionDef",
+      "description": "One suggestion point (SPEC.md §4.5). It yields either one value (`value`) or proposals (`actions`): exactly one of the two is present. The ID shares one namespace with action and view IDs.",
+      "type": "object",
+      "required": ["id", "description"],
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["value"], "description": "A value point." },
+        { "required": ["actions"], "description": "An action point." }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Inert, hand-authored, opaque key (SPEC.md §3), unique across actions, views and suggestion points. The frontend names it in `RequestSuggestion`."
+        },
+        "description": {
+          "type": "string",
+          "description": "The instruction to the model: what to suggest at this point. It takes the place of the user's utterance."
+        },
+        "views": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "IDs of registered views read for a request, in order (SPEC.md §4.4). Absent means an empty list."
+        },
+        "value": {
+          "$ref": "#/$defs/ValueType",
+          "description": "The point yields one value of this type, e.g. a string for a text field. The value is validated before it is sent and never applied by the agent."
+        },
+        "actions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "The point yields proposals: the IDs of the registered actions the model may reference at this point. Not empty."
+        }
+      }
     },
     "DisplayDef": {
       "title": "DisplayDef",

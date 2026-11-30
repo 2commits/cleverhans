@@ -84,6 +84,10 @@ export interface AgentOptions {
     app_instructions?: string;
     max_validation_retries?: number;
     describe_context?: boolean;
+    /** At most this many views are read per turn (spec §4.4). */
+    max_views_per_turn?: number;
+    /** A view whose compact JSON is longer is not shown (spec §4.4). */
+    max_view_bytes?: number;
   };
 }
 

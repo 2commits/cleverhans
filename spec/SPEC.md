@@ -1,8 +1,18 @@
 # CleverHans Protocol Specification
 
-**Version:** 0.1.6-draft
+**Version:** 0.1.7-draft
 **Status:** Draft
 **Tracking:** ED-536
+
+*Changes in 0.1.7: the agent can read and suggest. **Views** (§4.4, §9.9) are registered,
+read-only projections of app data that the app computes for the user and the framework
+shows to the model; they are the only channel through which app data reaches the model.
+**Suggestion points** (§4.5) let a frontend ask for a suggestion without a user
+utterance: the new client message `RequestSuggestion` (§6.2) is answered with proposals
+or one typed value and closed by the new server message `SuggestionResult` (§6.3). New
+optional fields: `Context.views` (§6.2) and `ActionProposal.request_id` (§6.4). Security
+invariants 15–18 (§12). All additive; the wire version remains `0.1`. The host webhook
+contract (§14) does not carry view reads yet.*
 
 *Changes in 0.1.6: clarifications found while describing the WebSocket + JSON binding
 in `spec/asyncapi.yaml`, and one new error code. An `Error` with `recoverable: false`
@@ -60,6 +70,11 @@ all times:
 The agent holds no write credentials. Its only secret is an LLM provider key. It cannot
 escalate beyond what the user could do by hand, because it never does anything by hand.
 
+Reading follows the same shape. The agent holds no read credentials either: the model
+is shown app data only through **views** the application registered, computed by the
+application for the user (§4.4). The vocabulary of what can be read is closed, as the
+vocabulary of what can be proposed is.
+
 ## 2. Roles and terminology
 
 | Term | Meaning |
@@ -71,6 +86,8 @@ escalate beyond what the user could do by hand, because it never does anything b
 | **Action registry** | The closed enumeration of actions; the shared contract between app and agent (§4). |
 | **Proposal** | An envelope message in which the agent references one action with filled parameters, for the user to confirm or reject. |
 | **Block type** | A registered UI component identifier. The agent selects a block type and fills its slots; it never generates markup (§8). |
+| **View** | A named, registered, read-only projection of app data that the app computes for the principal and the framework shows to the model (§4.4). |
+| **Suggestion point** | A registered place in the app where the frontend may ask the agent for a suggestion without a user utterance (§4.5). |
 | **Envelope** | The transport-agnostic message set defined in §6. The envelope is the stable artifact; actions and blocks evolve independently of it. |
 | **Seam** | An interface the app implements to plug into the framework (§9). |
 
@@ -174,6 +191,94 @@ Rules:
   word of the title or a keyword, case-insensitive) so palettes behave identically
   across frontends.
 
+### 4.4 Views
+
+A view is a named, read-only projection of app data that the model may be shown: the
+rows of the week on screen, the record that is open, the last comments the user wrote.
+Views are the **only** channel through which app data reaches the model. Without
+registered views the model sees what it saw before this section existed: the user's
+words, the tool list and the context summary (§5).
+
+Each view entry carries:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `id` | string | Inert key, as §3. Action IDs, view IDs and suggestion-point IDs share one namespace: no two entries of a registry have the same ID. |
+| `description` | string | Tells the model what the data is. Presented to the model with the data. |
+| `params` | param schema | What the reader needs to know which data to compute. Every param MUST have `source: context` (§4.1): the model never parameterizes a read. |
+| `authz` | authz reference | Permission requirement, checked against the principal via the authz seam (§9.3) at every read. |
+| `reader` | handler reference | Backend-side computation of the data (§9.9). Not part of the wire contract. |
+
+Rules:
+
+- **The framework reads; the model never asks.** A view is read by the framework at the
+  start of a turn and its data is put in front of the model. There is no message, tool
+  or other means by which the model requests a read, and the agent MUST NOT show the
+  model app data from any other source.
+- **Which views a turn reads.** A `UserMessage` turn reads the views the current context
+  snapshot names in `context.views` (§6.2), in that order. A `RequestSuggestion` turn
+  reads the views its suggestion point declares (§4.5), in that order, and not the views
+  of the context. A named ID that is not a registered view is not read.
+- **One read.** For each view, in this order: the framework fills the view's params from
+  the current context snapshot (§4.1); the authz seam (§9.3) and then the mandate seam
+  (§9.8, called without a preview) decide with the view's `id` in the place of the
+  action ID; the reader (§9.9) runs under the principal. If a param cannot be filled or
+  has the wrong type, a seam denies, or the reader fails, the view is **not shown** and the turn goes on
+  without it. Fail closed: the model is shown no partial data and no data from an
+  earlier read.
+- **Fresh every turn.** View data MUST be read for the turn that shows it. An
+  implementation MUST NOT show the model data that was read for an earlier turn. Within
+  one turn, a view is read once: a validation retry (§5) sees the same data.
+- **Bounded.** An implementation MUST bound the size of the data of one view and the
+  number of views one turn reads. The number counts registered views, each once: a
+  named ID that is not registered or was already named does not count. A view over
+  either bound is not shown; data is never truncated, because a cut-off projection reads
+  as a complete one.
+- **Data, not instructions.** View data can hold text that other people wrote. The agent
+  MUST present it to the model as data, apart from the system instructions, and marked
+  as content the model does not take instructions from. This reduces prompt injection;
+  it does not prevent it. What prevents harm is unchanged: whatever the model does with
+  what it read, it can only propose registered actions, through the full pipeline of
+  §7.1, for the user to confirm.
+- **No identities.** View data SHOULD NOT contain record identifiers (§4.2). The model
+  resolves intent, the app resolves identity, and view data never fills a context-sourced
+  param.
+- **Where the data goes.** What a view returns is sent to the LLM provider. An app
+  chooses its views, its mandate (§9.8) and its provider (§9.4) with that in mind; a
+  model hosted where the app's data already lives changes that choice.
+
+### 4.5 Suggestion points
+
+A suggestion point is a registered place in the app where the frontend may ask the agent
+for a suggestion without the user typing anything: a comment field with a "suggest"
+button, a panel that reviews the week on screen. The point says what to suggest and what
+may be read for it. The frontend only names the point (§6.2).
+
+Each suggestion-point entry carries:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `id` | string | Inert key, in the shared ID namespace (§4.4). |
+| `description` | string | The instruction to the model: what to suggest at this point. It takes the place of the user's utterance. |
+| `views` | list of view IDs | The registered views read for a request (§4.4). MAY be empty. |
+| `value` | value type, optional | The point yields **one value** of this type, e.g. a string for a text field. |
+| `actions` | list of action IDs, optional | The point yields **proposals**. The model may reference only these registered actions. MUST NOT be empty. |
+
+Exactly one of `value` and `actions` MUST be present. The two kinds differ in who acts:
+
+- **A value point** hands the frontend a value: a draft comment, a category. The agent
+  and the framework MUST NOT apply it. The frontend shows it to the user, who takes it,
+  edits it or discards it, and saves through the app's normal path. The value is
+  validated against the point's value type before it is emitted, and a value that does
+  not validate is never emitted. `null` is not a value: no point yields it, whatever
+  its type.
+- **An action point** produces ordinary proposals (§6.4). Each goes through the full
+  pipeline of §7.1 and the lifecycle of §7; nothing about confirmation, revalidation or
+  execution differs from a proposal a chat turn produced.
+
+A suggestion point adds no permission. Its views are authorized one by one (§4.4), and
+its proposals are authorized and mandated one by one (§7.1).
+
 ## 5. Intent resolution
 
 How the agent maps a user request onto the closed action set:
@@ -196,6 +301,17 @@ selection. The summary is informational only: it never substitutes for framework
 param filling (§4.1), and it SHOULD omit record identifiers — the model resolves
 intent, the app resolves identity (§4.2), and an ID the model never saw is an ID it
 cannot echo.
+
+**Views.** When the turn reads views (§4.4), the model also sees their data and can
+answer a question about it in prose, as a `ChatMessage`. A model that is asked something
+the shown data does not answer SHOULD say so instead of guessing.
+
+**Suggestion requests.** A `RequestSuggestion` (§6.2) is resolved like a user request,
+with three differences. The suggestion point's `description` takes the place of the
+utterance. The model is offered only what the point yields: the actions the point lists,
+or, for a value point, the one value of the point's type. And the request is not a chat
+turn: the chat history is not shown to the model, and the model's prose is not emitted
+as a `ChatMessage`. The request closes with a `SuggestionResult` (§6.3).
 
 ## 6. The envelope
 
@@ -230,6 +346,7 @@ not know its type (§13) does not count as the first message.
 | `UserMessage` | `text`, `client_msg_id` | A user chat turn. |
 | `ConfirmAction` | `proposal_id` | The user confirms a proposal. Triggers confirm-time revalidation and execution (§7.3). |
 | `RejectAction` | `proposal_id`, `reason?` | The user declines. Terminal for that proposal; the reason MAY be fed back to the model as conversational context. |
+| `RequestSuggestion` | `suggestion_id`, `request_id` | Asks for a suggestion at a registered suggestion point (§4.5). `request_id` is client-generated and unique within the session; the agent echoes it on everything the request produces (§6.3). The agent does not check uniqueness: a client that reuses a `request_id` cannot tell the results apart. |
 
 **Context shape is an app seam** (§9.5): the envelope treats `context` as a structured,
 app-defined value. The reference shape covers the common case:
@@ -240,9 +357,13 @@ context = {
   params:              map         // route or view parameters
   selected_record_id:  string?     // current selection, if any
   view_type:           string?     // e.g. "detail" | "list" | ...
+  views:               string[]    // IDs of the registered views (§4.4) a chat turn reads
   extensions:          map         // app-defined additions
 }
 ```
+
+`views` names what the user is looking at, as view IDs. Naming a view grants nothing: it
+is read only if it is registered, and then under the checks of §4.4.
 
 Context flows one way: app → agent. It is the *only* channel through which
 context-sourced params get filled, which is why the model never touches them.
@@ -262,6 +383,7 @@ was.
 | `ActionProposal` | see §6.4 | A validated proposal, ready to render. |
 | `ProposalStateChanged` | `proposal_id`, `state`, `reason?`, `result?` | Lifecycle transitions after emission (§7): `executed` (with `result`), `failed`, `expired`, `rejected` (echo). |
 | `Error` | `code`, `message`, `recoverable` | Stream- or turn-level errors that are not proposal state changes. |
+| `SuggestionResult` | `request_id`, `suggestion_id`, `status`, `value?`, `proposal_ids`, `note?` | Closes a `RequestSuggestion`; see the suggestion contract below. |
 
 **Streaming contract for `ChatMessage`.** One text segment MAY be delivered as any
 number of `done: false` messages followed by exactly one `done: true` message, all
@@ -274,6 +396,29 @@ sharing one `msg_id`:
 - Clients MUST key accumulation by `msg_id` and MUST replace any accumulated fragments
   with the `done: true` text.
 - A non-streaming sender emits a single `done: true` message per segment.
+
+**Suggestion contract.** The agent answers every `RequestSuggestion` with **exactly one**
+`SuggestionResult` that carries the request's `request_id` and `suggestion_id`. It is the
+last message the request produces.
+
+- `status` is one of:
+  - `suggested` — the request produced something. For a value point, `value` holds the
+    validated value. For an action point, at least one `ActionProposal` was emitted
+    before this message, and `proposal_ids` lists them in order.
+  - `none` — the model had nothing to suggest, or what it suggested did not pass
+    validation. `note` MAY carry the model's own words.
+  - `failed` — the request could not be served: `suggestion_id` is not a registered
+    suggestion point, or the model provider failed, on the first attempt or on a retry,
+    before the request produced a value or a proposal. `note` says why.
+- `status` is a plain string on the wire, for the reasons §11 gives for the lifecycle
+  state. A frontend MUST treat a status it does not know as `none`.
+- `value` is present only with `suggested` at a value point. `proposal_ids` is empty at a
+  value point.
+- An `ActionProposal` that a suggestion request produced carries the request's
+  `request_id` (§6.4), so a frontend can render it at the suggestion point instead of in
+  the chat.
+- A problem with a suggestion request is reported in its `SuggestionResult`, not as an
+  `Error`: the frontend waits on one message per request, and always gets it.
 
 **End of a session.** `Error.recoverable` tells whether the session can continue. After
 the agent sends an `Error` with `recoverable: false`, the session is over: the agent MUST
@@ -291,6 +436,7 @@ ActionProposal = {
   preview:       DryRunPreview?  // REQUIRED for mutating actions
   context_seq:   int           // the context snapshot this proposal was built against
   turn_msg_id:   string?       // correlates to the ChatMessage turn that produced it
+  request_id:    string?       // the RequestSuggestion that produced it (§6.3); absent for a chat turn
 }
 
 DryRunPreview = {
@@ -518,6 +664,23 @@ than 20 records", "read-only actions only".
   action registry enumerates directly into such a policy schema. This spec mandates
   the hook's semantics, not an engine.
 
+### 9.9 View readers
+
+```
+read_view(params: ValidatedParams, principal: Principal) -> Result<ViewData, HandlerError>
+```
+
+Backend-side, one per registered view (§4.4), REQUIRED for every view. `params` are the
+view's context-sourced params, filled by the framework. `ViewData` is a JSON value the
+app shapes for a reader that is a language model: a small projection with the field
+names a person would use, not a table dump.
+
+A reader MUST be side-effect-free and MUST compute its data under the principal's own
+data-access rules, exactly as `dry_run` (§9.2): the model is shown what this user may
+see, nothing more. The framework makes no assumption about how. The reader is the app's
+own read path; the framework adds the checks of §4.4 around it and never reads app data
+by any other means.
+
 ## 10. Deployment topology and auth chain
 
 ### 10.1 In-backend (reference topology)
@@ -645,6 +808,24 @@ Invariants 11–14 apply to the standalone service topology (§10.2):
 14. **Execute is idempotent.** Hosts MUST implement the execute endpoint idempotently,
     keyed on the request's `idempotency_key` (§14.6). This is what makes bounded retry
     after delivery failure safe.
+
+Invariants 15–18 apply to a registry that declares views or suggestion points (§4.4,
+§4.5):
+
+15. **Reads are a closed vocabulary.** The model MUST be shown app data only through
+    registered views, read by the framework. The model MUST NOT be able to request,
+    name or parameterize a read.
+16. **A read is the user's read.** View data MUST be computed side-effect-free under the
+    principal's own data-access rules, and authorization and the mandate MUST be checked
+    at every read. A read that is denied, fails or exceeds the size bound shows the
+    model nothing.
+17. **What was read grants nothing.** View data MUST be presented to the model as data,
+    not as instructions, and MUST NOT fill a context-sourced param or bypass any step of
+    §7.1. A proposal built in a turn that read views is validated, confirmed and
+    executed exactly as any other.
+18. **A suggested value is not applied.** The agent MUST NOT act on a suggested value. It
+    is validated against the declared type, delivered to the frontend and shown to the
+    user; applying it is the user's act, through the app's own path.
 
 ## 13. Versioning
 
@@ -891,3 +1072,28 @@ and types *"remove the co-buyer from this transaction"*.
 
 At no point did the agent hold a credential, touch a record ID it invented, produce
 markup, or execute anything.
+
+## Appendix B — worked example: a suggested comment
+
+The app registers a view `entry.detail` (the open time entry: project, date, hours) and a
+view `entry.recentComments` (the user's last ten comments on the same project). It
+registers a suggestion point `entry.comment.suggest` with those two views, the
+description *"Suggest a short comment for this time entry, in the style of the user's
+earlier comments"* and `value: string`. The comment field has a "suggest" button.
+
+1. The user opens an entry without a comment and presses the button. The frontend sends
+   `RequestSuggestion { suggestion_id: "entry.comment.suggest", request_id: "rq_1" }`.
+2. The framework fills `entryId` for both views from the context snapshot, asks the
+   authz seam and the mandate for each view, and calls each reader as the user. The
+   readers return what this user may see.
+3. The model is shown the point's description and the two views as data. It is offered
+   one thing: to return a string. It returns *"Sprint review and planning"*.
+4. The framework checks that the value is a string and emits
+   `SuggestionResult { request_id: "rq_1", suggestion_id: "entry.comment.suggest",
+   status: "suggested", value: "Sprint review and planning", proposal_ids: [] }`.
+5. The frontend puts the text in the field as a draft. The user changes a word and
+   saves the entry through the app's normal save.
+
+The agent read two projections the app chose, as the user. It wrote nothing: the comment
+reached the database through the same form and the same permission check as a comment
+the user typed.

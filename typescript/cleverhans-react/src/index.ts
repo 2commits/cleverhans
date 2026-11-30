@@ -13,7 +13,9 @@ export {
   type ProposalLifecycleState,
   type ProposalStateChanged,
   type RejectAction,
+  type RequestSuggestion,
   type ServerEvent,
+  type SuggestionResult,
   type UserMessage,
 } from "./envelope";
 export {
