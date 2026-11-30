@@ -44,6 +44,15 @@ export type JsonObject = Record<string, Json>;
 /** An action handler: the app's normal execution path (spec §9.2). */
 export type Handler = (params: JsonObject, principal: JsonObject) => unknown | Promise<unknown>;
 
+/**
+ * A view reader (spec §9.9): computes the data of one view for the
+ * principal, side-effect-free, under the principal's own data-access rules.
+ * `params` are the view's context-sourced params. A throw (`Rejected` or any
+ * other) is a reader failure: the view is not shown for this turn, and
+ * nothing of the error reaches the model.
+ */
+export type ViewReader = (params: JsonObject, principal: JsonObject) => unknown | Promise<unknown>;
+
 /** Authorization: `null`/`true` allow, string denies with reason (§9.3). */
 export type Authorize = (
   principal: JsonObject,
@@ -75,6 +84,8 @@ export interface AgentOptions {
   dryRuns?: Record<string, Handler>;
   /** Declarative slot content per action ID. */
   slotBuilders?: Record<string, SlotTable>;
+  /** One reader per view ID; must cover every view (spec §4.4, §9.9). */
+  viewReaders?: Record<string, ViewReader>;
   /** Authorization resolver; omit to allow everything (dev only). */
   authorize?: Authorize;
   /** LLM provider. */
@@ -225,6 +236,7 @@ export class Agent {
       llmSpec,
       llmCallable,
       options.config ? JSON.stringify(options.config) : null,
+      mapValues(options.viewReaders, wrapHandler),
     );
   }
 

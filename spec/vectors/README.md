@@ -266,13 +266,12 @@ pending suggestion), so that only scripted events change state.
 |---|---|---|---|
 | Rust agent and binding layers (`crates/cleverhans-conformance/tests/conformance.rs`) | run | checked | checked |
 | Rust webhook re-run (`tests/webhook_conformance.rs`, agent layer through the §14 seams) | run, views read over `read_view` (§14.10) | checked | checked, from the `read_view` calls the mock host answered |
-| Node (`typescript/cleverhans-node/__test__/conformance.spec.ts`) | skipped with `it.skip`, the reason in the test name | not checked | n/a |
-| Python (`python/cleverhans-hitl/tests/test_conformance.py`) | skipped with `pytest.mark.skip` and a reason | not checked | n/a |
+| Node (`typescript/cleverhans-node/__test__/conformance.spec.ts`) | run | checked | checked |
+| Python (`python/cleverhans-hitl/tests/test_conformance.py`) | run | checked | checked |
 
-The Node and Python bindings refuse a registry that declares views: they
-have no reader callback yet. Their scripted model runs inside the native
-binding, so they cannot see its requests; the Rust runners check the same
-vectors' `expect_llm`.
+The Node and Python runners pass view readers and the model to the binding
+as host callbacks. The runner scripts the model in the host language, so it
+records every request for `expect_llm` and sees script exhaustion.
 
 ## Per-binding directives
 

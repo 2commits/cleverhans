@@ -210,6 +210,91 @@ describe("napi bridge", () => {
   });
 });
 
+const VIEWS_REGISTRY: JsonObject = {
+  ...REGISTRY,
+  views: [
+    {
+      id: "record.summary",
+      description: "The selected record: title and status",
+      params: [{ name: "recordId", type: "string", source: "context", required: true }],
+      authz_key: "record.read",
+    },
+  ],
+};
+const INIT_WITH_VIEW = {
+  ...INIT,
+  context: { ...INIT.context, views: ["record.summary"] },
+};
+
+/** A model that records what it was shown and answers in prose. */
+function recordingLlm(requests: JsonObject[]) {
+  return (request: JsonObject) => {
+    requests.push(request);
+    return [{ text: "It is the quarterly plan." }];
+  };
+}
+
+function shownText(request: JsonObject): string {
+  return (request.messages as { content: string }[]).map((message) => message.content).join("\n");
+}
+
+async function askWithView(reader: (params: JsonObject, principal: JsonObject) => unknown) {
+  const requests: JsonObject[] = [];
+  const agent = makeAgent(async () => ({}), {
+    registry: VIEWS_REGISTRY,
+    viewReaders: { "record.summary": reader },
+    llm: recordingLlm(requests),
+  });
+  const session = agent.session({ user_id: "alex" });
+  await session.handleCollect(INIT_WITH_VIEW);
+  const events = await session.handleCollect(ASK);
+  return { events, requests };
+}
+
+describe("view readers", () => {
+  it("reads a view as the principal and shows its data to the model", async () => {
+    const reads: [JsonObject, JsonObject][] = [];
+
+    const { events, requests } = await askWithView(async (params, principal) => {
+      reads.push([params, principal]);
+      return { title: "Quarterly plan", status: "draft" };
+    });
+
+    expect(reads).toEqual([[{ recordId: "r-1" }, { user_id: "alex" }]]);
+    expect(requests).toHaveLength(1);
+    expect(shownText(requests[0]!)).toContain("Quarterly plan");
+    expect(events.at(-1)).toMatchObject({ type: "chat_message", done: true, text: "It is the quarterly plan." });
+  });
+
+  it("a throwing reader is not shown, and nothing of its error reaches the model", async () => {
+    for (const fail of [
+      () => Promise.reject(new Rejected("store unavailable")),
+      () => {
+        throw new Error("store unavailable");
+      },
+    ]) {
+      const { events, requests } = await askWithView(fail);
+
+      expect(requests).toHaveLength(1);
+      expect(shownText(requests[0]!)).not.toContain("store unavailable");
+      expect(shownText(requests[0]!)).not.toContain("<view id=");
+      expect(events.at(-1)).toMatchObject({ type: "chat_message", done: true });
+    }
+  });
+
+  it("a view without a reader fails construction, naming the view", () => {
+    expect(() => makeAgent(async () => ({}), { registry: VIEWS_REGISTRY })).toThrow(
+      /no view reader registered for view `record\.summary`/,
+    );
+  });
+
+  it("a reader that matches no view fails construction, naming it", () => {
+    expect(() =>
+      makeAgent(async () => ({}), { viewReaders: { "record.history": async () => ({}) } }),
+    ).toThrow(/view_readers entry `record\.history` matches no view/);
+  });
+});
+
 class FakeSocket implements AgentSocket {
   sent: JsonObject[] = [];
   closes: [number | undefined, string | undefined][] = [];

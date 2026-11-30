@@ -137,6 +137,43 @@ names two views in the context and has "Suggest title" and "Suggest next
 step" buttons. See `crates/cleverhans-demo/registry.json` and
 `crates/cleverhans-demo/src/registry.rs`.
 
+## Readers in Node and Python
+
+Pass the readers by view ID beside the handlers. A reader takes `(params,
+principal)` and returns the data, sync or async, like a handler. A view
+without a reader, and a reader for an ID that is not a view, fail
+construction with an error that names the ID.
+
+```ts
+const agent = new Agent({
+  registry: "registry.json",
+  handlers: { "note.archive": archiveNote },
+  viewReaders: {
+    "note.open": async (params, principal) => {
+      const note = await loadNoteFor(principal, String(params.noteId)); // your query
+      return { title: note.title, text: note.text };
+    },
+  },
+  llm,
+});
+```
+
+```python
+async def read_open_note(params, principal):
+    note = await load_note_for(principal, params["noteId"])  # your query
+    return {"title": note.title, "text": note.text}
+
+agent = cleverhans_agent.Agent(
+    registry="registry.json",
+    handlers={"note.archive": archive_note},
+    view_readers={"note.open": read_open_note},
+    llm=llm,
+)
+```
+
+A reader that throws or raises, `Rejected` included, is a failed read: the
+view is not shown for that turn, and nothing of the error reaches the model.
+
 ## The security model in plain words
 
 - **A closed vocabulary of reads.** The model sees app data only through the
@@ -179,16 +216,20 @@ step" buttons. See `crates/cleverhans-demo/registry.json` and
 - **No identities.** Leave record IDs out of view data (§4.2). The model
   resolves intent, the app resolves identity, and an ID the model never saw
   is an ID it cannot echo.
-- **Bindings.** View readers exist in the Rust library today (in-process
-  agent over the WebSocket or gRPC binding). The Node and Python bindings
-  refuse a registry that declares views, because they have no reader
-  callback yet. Suggestion points without views work in every binding.
+- **Bindings.** View readers exist in the Rust library (in-process agent
+  over the WebSocket or gRPC binding), in the Node and Python bindings
+  (`viewReaders`, `view_readers`) and in the standalone service. Suggestion
+  points work in every binding.
 - **The standalone service.** `cleverhans serve` reads each view over the
   host's `read_view` webhook (spec §14.10), after the host's `authorize`
   endpoint allowed the view's ID (§14.4). Every view of the registry needs
   a read route in `[views]`, or the service does not start. The service has
   no mandate seam (§9.8): the host's `authorize` endpoint alone decides. See
   [`hosting-webhooks.md`](hosting-webhooks.md#views-read_view).
+- **No mandate in Node and Python.** These bindings do not expose the
+  mandate seam (§9.8). Their view reads and proposals run without a
+  mandate: your authz seam alone decides. Use the Rust library when you
+  need a mandate.
 
 ## Evals
 
