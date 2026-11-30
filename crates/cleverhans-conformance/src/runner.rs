@@ -5,7 +5,9 @@ use serde_json::Value;
 use cleverhans_core::envelope::ClientEvent;
 use cleverhans_ws_core::FramePump;
 
-use crate::fixture::{Fixture, Frame, Layer, Step, Vector, VectorPrincipal, build_agent};
+use crate::fixture::{
+    Fixture, Frame, Layer, ReadLog, ScriptedAgent, Step, Vector, VectorPrincipal, build_agent,
+};
 use crate::matcher::{Bindings, match_events, substitute};
 
 /// Runs a vector; `Err` carries a report naming the failing step.
@@ -39,7 +41,8 @@ pub(crate) fn normalize(events: Vec<Value>, vector: &Vector) -> Vec<Value> {
 }
 
 async fn run_agent_layer(fixture: &Fixture, vector: &Vector) -> Result<(), String> {
-    let (agent, log) = build_agent(fixture, vector);
+    let scripted = build_agent(fixture, vector);
+    let agent = &scripted.agent;
     let mut session = cleverhans_core::agent::Session::new(VectorPrincipal);
     let mut bindings = Bindings::default();
     let mut buffer: Vec<Value> = Vec::new();
@@ -68,11 +71,12 @@ async fn run_agent_layer(fixture: &Fixture, vector: &Vector) -> Result<(), Strin
     if !normalize(std::mem::take(&mut buffer), vector).is_empty() {
         return Err("trailing events after the last expect".to_owned());
     }
-    check_executions(vector, &log)
+    check_seams(vector, &scripted)
 }
 
 async fn run_binding_layer(fixture: &Fixture, vector: &Vector) -> Result<(), String> {
-    let (agent, log) = build_agent(fixture, vector);
+    let scripted = build_agent(fixture, vector);
+    let agent = &scripted.agent;
     // Drive the same per-frame state machine the FFI bindings use;
     // run_session is a thin loop over it (covered by ws-core's own tests).
     let mut pump = FramePump::new(VectorPrincipal);
@@ -84,7 +88,7 @@ async fn run_binding_layer(fixture: &Fixture, vector: &Vector) -> Result<(), Str
         };
         // Frames after the end are still fed: a closed session must answer
         // none of them (spec §6.3), and the exact `expect` list proves it.
-        pump.handle_frame(&agent, &frame, &mut |json: String| {
+        pump.handle_frame(agent, &frame, &mut |json: String| {
             raw_events.push(json);
             true
         })
@@ -106,7 +110,29 @@ async fn run_binding_layer(fixture: &Fixture, vector: &Vector) -> Result<(), Str
     let actual = normalize(actual, vector);
     let mut bindings = Bindings::default();
     match_events(&vector.expect, &actual, &mut bindings)?;
-    check_executions(vector, &log)
+    check_seams(vector, &scripted)
+}
+
+/// The checks after the last step: the model script, `expect_llm`,
+/// `view_reads` and `executions`.
+fn check_seams(vector: &Vector, scripted: &ScriptedAgent) -> Result<(), String> {
+    scripted.llm.check(vector.expect_llm.as_deref())?;
+    check_reads(vector, &scripted.reads)?;
+    check_executions(vector, &scripted.executions)
+}
+
+fn check_reads(vector: &Vector, log: &ReadLog) -> Result<(), String> {
+    let Some(expected) = &vector.view_reads else {
+        return Ok(());
+    };
+    let actual = log.lock().expect("read log lock").clone();
+    if *expected == actual {
+        Ok(())
+    } else {
+        Err(format!(
+            "view_reads diverge: expected {expected:?}, got {actual:?}"
+        ))
+    }
 }
 
 fn check_executions(vector: &Vector, log: &crate::fixture::ExecutionLog) -> Result<(), String> {

@@ -10,13 +10,17 @@
 //!   `cleverhans_core::seams::typed_handler`
 //! - one enum per string-enum param (closed vocabularies stay closed)
 //!
+//! [`rust_schema_module`] takes the whole document and adds, when the
+//! document has them, `view_ids` and `suggestion_ids` constant modules.
+//!
 //! The output is a plain module file: write it to `src/generated.rs`, add
 //! `pub mod generated;`, and keep it fresh with a golden test comparing
-//! [`rust_module`] output against `include_str!`.
+//! [`rust_schema_module`] output against `include_str!`.
 
 use std::fmt::Write as _;
 
 use cleverhans_core::registry::{ActionDef, BlockDef, ParamSource, ParamSpec, ValueType};
+use cleverhans_core::schema::RegistrySchema;
 
 use crate::pascal_ident;
 
@@ -167,9 +171,42 @@ pub fn rust_module<'a>(
     out
 }
 
+/// Renders the full generated Rust module for a registry document.
+///
+/// The output is [`rust_module`] for the document's actions and blocks,
+/// followed by a `view_ids` module when the document has views and a
+/// `suggestion_ids` module when it has suggestion points. A document with
+/// neither yields exactly the [`rust_module`] output. IDs are emitted in
+/// document order; an exported schema is ID-sorted.
+#[must_use]
+pub fn rust_schema_module(schema: &RegistrySchema) -> String {
+    let mut out = rust_module(&schema.actions, &schema.blocks);
+    if !schema.views.is_empty() {
+        let view_ids: Vec<&str> = schema.views.iter().map(|v| v.id.as_str()).collect();
+        push_const_module(
+            &mut out,
+            "view_ids",
+            "View IDs of the registry, for `RegistryBuilder::attach_reader`.",
+            &view_ids,
+        );
+    }
+    if !schema.suggestions.is_empty() {
+        let suggestion_ids: Vec<&str> = schema.suggestions.iter().map(|s| s.id.as_str()).collect();
+        push_const_module(
+            &mut out,
+            "suggestion_ids",
+            "Suggestion point IDs of the registry, as sent in `RequestSuggestion`.",
+            &suggestion_ids,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use cleverhans_core::registry::SlotSpec;
+    use std::collections::BTreeMap;
+
+    use cleverhans_core::registry::{SlotSpec, SuggestionDef, ViewDef};
 
     use super::*;
 
@@ -271,6 +308,71 @@ mod tests {
                 "#[serde(deny_unknown_fields)]\npub struct TransactionCoBuyerRemoveParams {"
             ),
             "missing deny_unknown_fields in:\n{module}"
+        );
+    }
+
+    fn deal_view() -> ViewDef {
+        ViewDef {
+            id: "deal.summary".to_owned(),
+            description: "The open deal".to_owned(),
+            params: Vec::new(),
+            authz_key: "deal".to_owned(),
+        }
+    }
+
+    fn title_suggestion() -> SuggestionDef {
+        SuggestionDef {
+            id: "deal.titleSuggestion".to_owned(),
+            description: "Suggest a title".to_owned(),
+            views: vec!["deal.summary".to_owned()],
+            value: Some(ValueType::String),
+            actions: None,
+        }
+    }
+
+    fn schema(views: Vec<ViewDef>, suggestions: Vec<SuggestionDef>) -> RegistrySchema {
+        RegistrySchema {
+            schema_uri: None,
+            spec_version: cleverhans_core::SPEC_VERSION.to_owned(),
+            blocks: vec![confirm_block()],
+            actions: vec![remove_action()],
+            views,
+            suggestions,
+            context_params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn schema_module_emits_view_and_suggestion_id_constants() {
+        let module = rust_schema_module(&schema(vec![deal_view()], vec![title_suggestion()]));
+
+        assert!(
+            module.contains(
+                "/// View IDs of the registry, for `RegistryBuilder::attach_reader`.\n\
+                 pub mod view_ids {\n    \
+                 /// `deal.summary`\n    \
+                 pub const DEAL_SUMMARY: &str = \"deal.summary\";\n}"
+            ),
+            "missing view_ids module in:\n{module}"
+        );
+        assert!(
+            module.contains(
+                "/// Suggestion point IDs of the registry, as sent in `RequestSuggestion`.\n\
+                 pub mod suggestion_ids {\n    \
+                 /// `deal.titleSuggestion`\n    \
+                 pub const DEAL_TITLE_SUGGESTION: &str = \"deal.titleSuggestion\";\n}"
+            ),
+            "missing suggestion_ids module in:\n{module}"
+        );
+    }
+
+    #[test]
+    fn schema_module_without_views_or_suggestions_equals_rust_module() {
+        let document = schema(Vec::new(), Vec::new());
+
+        assert_eq!(
+            rust_schema_module(&document),
+            rust_module(&document.actions, &document.blocks)
         );
     }
 }

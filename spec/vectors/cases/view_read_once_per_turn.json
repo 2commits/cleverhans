@@ -1,0 +1,127 @@
+{
+  "name": "view_read_once_per_turn",
+  "description": "View data is read once per turn: a validation retry sees the same data without a second read, and the next turn reads again and sees only the fresh data.",
+  "spec": [
+    "4.4",
+    "5"
+  ],
+  "layer": "agent",
+  "fixture": "notes-views",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "note.archive",
+          "arguments": {
+            "reason": "old"
+          }
+        }
+      }
+    ],
+    [
+      {
+        "text": "Should I archive it?"
+      }
+    ],
+    [
+      {
+        "text": "It is a retro now."
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail",
+          "views": [
+            "note.open"
+          ]
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "user_message",
+        "text": "tidy this note",
+        "client_msg_id": "c-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "chat_message",
+          "done": true,
+          "text": "Should I archive it?"
+        }
+      ]
+    },
+    {
+      "send": {
+        "type": "user_message",
+        "text": "and now?",
+        "client_msg_id": "c-2"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "chat_message",
+          "done": true,
+          "text": "It is a retro now."
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "shown": [
+        "sprint demo"
+      ],
+      "not_shown": [
+        "sprint retro"
+      ]
+    },
+    {
+      "shown": [
+        "sprint demo"
+      ],
+      "not_shown": [
+        "sprint retro"
+      ]
+    },
+    {
+      "shown": [
+        "sprint retro"
+      ],
+      "not_shown": [
+        "sprint demo"
+      ]
+    }
+  ],
+  "view_reads": [
+    {
+      "view_id": "note.open",
+      "params": {
+        "noteId": "n-1"
+      }
+    },
+    {
+      "view_id": "note.open",
+      "params": {
+        "noteId": "n-1"
+      }
+    }
+  ],
+  "executions": []
+}

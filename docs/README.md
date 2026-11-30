@@ -29,6 +29,8 @@ JSON binding ([`spec/asyncapi.yaml`](../spec/asyncapi.yaml)), are in
   one Rust core sits under every binding
 - [Adding an action](adding-actions.md) — the registry edit → codegen →
   handlers → UI → evals loop
+- [Views and suggestion points](views-and-suggestions.md) — show the model
+  app data it may read, and ask for a suggestion without a user message
 - [Troubleshooting](troubleshooting.md)
 - [Releasing](releasing.md) — semver tags, prerelease dist-tags, the
   `scripts/set-version.sh` bump

@@ -1,0 +1,69 @@
+{
+  "name": "suggestion_value_text_is_none",
+  "description": "A model that answers in text instead of returning a value suggests nothing: status none, no value, no chat message.",
+  "spec": [
+    "4.5",
+    "5",
+    "6.3",
+    "12.18"
+  ],
+  "layer": "agent",
+  "fixture": "notes",
+  "llm": [
+    [
+      {
+        "text": "There is nothing to suggest yet."
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.title.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.title.suggest",
+          "status": "none",
+          "value": {
+            "$absent": true
+          },
+          "proposal_ids": {
+            "$exact": []
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.title.suggest"
+      ]
+    }
+  ],
+  "executions": []
+}

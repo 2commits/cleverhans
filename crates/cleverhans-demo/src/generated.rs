@@ -68,3 +68,19 @@ pub struct DocumentsDeleteByStatusParams {
     /// source: utterance
     pub status: DocumentsDeleteByStatusStatus,
 }
+
+/// View IDs of the registry, for `RegistryBuilder::attach_reader`.
+pub mod view_ids {
+    /// `document.open`
+    pub const DOCUMENT_OPEN: &str = "document.open";
+    /// `documents.list`
+    pub const DOCUMENTS_LIST: &str = "documents.list";
+}
+
+/// Suggestion point IDs of the registry, as sent in `RequestSuggestion`.
+pub mod suggestion_ids {
+    /// `document.review.suggest`
+    pub const DOCUMENT_REVIEW_SUGGEST: &str = "document.review.suggest";
+    /// `document.title.suggest`
+    pub const DOCUMENT_TITLE_SUGGEST: &str = "document.title.suggest";
+}

@@ -1,0 +1,84 @@
+{
+  "name": "suggestion_action_not_offered",
+  "description": "An action point offers only its listed actions: a registered action it does not list is not proposed, and nothing executes.",
+  "spec": [
+    "4.5",
+    "5",
+    "6.3",
+    "12.2"
+  ],
+  "layer": "agent",
+  "fixture": "notes",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "note.delete",
+          "arguments": {}
+        }
+      }
+    ],
+    [
+      {
+        "text": "Nothing to tidy."
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.tidy.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.tidy.suggest",
+          "status": "none",
+          "value": {
+            "$absent": true
+          },
+          "proposal_ids": {
+            "$exact": []
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.archive",
+        "note.pin"
+      ]
+    },
+    {
+      "tools": [
+        "note.archive",
+        "note.pin"
+      ]
+    }
+  ],
+  "executions": []
+}

@@ -1,0 +1,86 @@
+{
+  "name": "suggestion_value_reads_point_views",
+  "description": "Appendix B: a value point reads its views as the user, shows them to the model as data, and hands back the validated value without applying it.",
+  "spec": [
+    "4.4",
+    "4.5",
+    "9.9",
+    "12.18",
+    "B"
+  ],
+  "layer": "agent",
+  "fixture": "notes-views",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "note.title.suggest",
+          "arguments": {
+            "value": "Sprint demo plan"
+          }
+        }
+      }
+    ]
+  ],
+  "authz": {
+    "default": "allow"
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/notes/n-1",
+          "selected_record_id": "n-1",
+          "view_type": "detail"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "request_suggestion",
+        "suggestion_id": "note.title.suggest",
+        "request_id": "rq-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "suggestion_result",
+          "request_id": "rq-1",
+          "suggestion_id": "note.title.suggest",
+          "status": "suggested",
+          "value": {
+            "$exact": "Sprint demo plan"
+          },
+          "proposal_ids": {
+            "$exact": []
+          }
+        }
+      ]
+    }
+  ],
+  "expect_llm": [
+    {
+      "tools": [
+        "note.title.suggest"
+      ],
+      "shown": [
+        "Plan the sprint demo"
+      ]
+    }
+  ],
+  "view_reads": [
+    {
+      "view_id": "note.open",
+      "params": {
+        "noteId": "n-1"
+      }
+    }
+  ],
+  "executions": []
+}

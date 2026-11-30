@@ -204,6 +204,10 @@ user message ──► agent (LLM) ──► validated proposal + dry-run previe
   The protocol envelope never carries credentials.
 - **Previews before mutations.** Mutating actions must implement a dry-run,
   so users confirm against what *will* happen, not a guess.
+- **Reads are registered too.** Views let the model see app data the app
+  reads for the user, under the user's permissions; suggestion points let a
+  button ask for a draft value or a proposal without a chat message. See
+  [docs/views-and-suggestions.md](docs/views-and-suggestions.md).
 - **Test without a model.** A scripted LLM (`test-util` / `provider:
   "scripted"`) drives the real pipeline offline; an eval harness measures
   action-mapping accuracy against live models.
@@ -222,6 +226,7 @@ that all three bindings pass — every host behaves identically.
 | [Webhook hosting](docs/hosting-webhooks.md) | Any language: `cleverhans serve` + four endpoints |
 | [React quickstart](docs/quickstart-react.md) | Styled drop-in or headless hooks |
 | [Adding an action](docs/adding-actions.md) | Registry edit → codegen → handlers → UI → evals |
+| [Views and suggestion points](docs/views-and-suggestions.md) | Show the model app data; ask for suggestions from a button |
 | [Architecture](docs/architecture.md) | How the one Rust core sits under every binding |
 | [Troubleshooting](docs/troubleshooting.md) | Common integration issues |
 

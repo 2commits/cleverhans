@@ -110,4 +110,6 @@ a selection, and one near-boundary utterance that should decline:
 ```
 
 Run with `cleverhans::evals::run_suite` (or the demo CLI:
-`cargo run -p cleverhans-demo -- eval <cases.json>`).
+`cargo run -p cleverhans-demo -- eval <cases.json>`). Questions answered
+from views and suggestion requests have their own case kinds (`answer`,
+`suggestion`); see [Views and suggestion points](views-and-suggestions.md).

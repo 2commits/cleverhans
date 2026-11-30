@@ -12,6 +12,10 @@ cleverhans-codegen --schema registry.json --ts out.ts --check   # CI freshness g
 ```
 
 Library emitters (`typescript_module`, `python_module`, `rust_module`) for
-build scripts. JS and Python teams without a Rust toolchain get the same
+build scripts. The `*_schema_module` variants (`typescript_schema_module`,
+`python_schema_module`, `rust_schema_module`) take the whole document and
+also emit typed IDs for its views and suggestion points (`ViewId` and
+`SuggestionId` unions, `view_ids` and `suggestion_ids` constants). The CLI
+uses them. JS and Python teams without a Rust toolchain get the same
 codegen through `npx cleverhans-codegen` (`@cleverhans/node`) or
 `cleverhans_agent.generate_types(...)` (PyPI `cleverhans-hitl`).

@@ -44,3 +44,9 @@ ACTIONS: dict[ActionId, ActionMeta] = {
     "document.rename": {"block_type": "confirm", "mutates": True},
     "documents.deleteByStatus": {"block_type": "bulk_preview", "mutates": True},
 }
+
+# View IDs of the registry (spec §4.4).
+ViewId = Literal["document.open", "documents.list"]
+
+# Suggestion point IDs of the registry, as sent in `RequestSuggestion` (spec §4.5).
+SuggestionId = Literal["document.review.suggest", "document.title.suggest"]

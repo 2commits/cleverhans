@@ -111,11 +111,13 @@ fn short_timeouts() -> Timeouts {
     }
 }
 
-/// Assembles a webhook-seamed agent over a [`MockHost`].
+/// Assembles a webhook-seamed agent over a [`MockHost`]. Returns the
+/// scripted model too, for the runner's checks on it.
 ///
 /// # Panics
 ///
-/// On fixture-authoring errors — loud failure is the point.
+/// On fixture-authoring errors — loud failure is the point — and on a
+/// fixture that declares views: the §14 contract has no view reader yet.
 #[must_use]
 pub fn build_webhook_agent(
     fixture: &Fixture,
@@ -124,7 +126,12 @@ pub fn build_webhook_agent(
     secret: &str,
     signing_key: Option<&str>,
     build_slots: bool,
-) -> (Arc<Agent<Value>>, Arc<HostClient>) {
+) -> (Arc<Agent<Value>>, Arc<HostClient>, Arc<ScriptedLlm>) {
+    assert!(
+        !fixture.declares_views(),
+        "fixture `{}` declares views; the webhook seams have no view reader",
+        fixture.name
+    );
     let client = Arc::new(
         HostClient::new(HostClientConfig {
             base_url: host.base_url(),
@@ -184,9 +191,10 @@ pub fn build_webhook_agent(
         };
     }
     let registry = builder.build().expect("fixture registry is valid");
+    let llm = Arc::new(ScriptedLlm::new(llm));
     let agent = Agent::new(
         Arc::new(registry),
-        Arc::new(ScriptedLlm::new(llm)),
+        Arc::clone(&llm) as Arc<dyn cleverhans_core::seams::LlmProvider>,
         Arc::new(WebhookAuthz::new(
             Arc::clone(&client),
             Route::from_str(&format!("POST {AUTHORIZE_PATH}")).expect("route"),
@@ -198,12 +206,13 @@ pub fn build_webhook_agent(
                 .expect("fixture registries map every context param"),
         ),
     );
-    (Arc::new(agent), client)
+    (Arc::new(agent), client, llm)
 }
 
 /// Reruns an agent-layer vector with every seam replaced by its webhook
 /// implementation against a [`MockHost`] serving the same scripts — the
-/// behavior-preservation proof for the §14 binding.
+/// behavior-preservation proof for the §14 binding. The caller skips
+/// vectors whose fixture declares views ([`Fixture::declares_views`]).
 ///
 /// # Errors
 ///
@@ -220,7 +229,8 @@ pub async fn run_agent_vector_via_webhooks(
         SECRET,
     )
     .await;
-    let (agent, _client) = build_webhook_agent(fixture, &vector.llm, &host, SECRET, None, false);
+    let (agent, _client, llm) =
+        build_webhook_agent(fixture, &vector.llm, &host, SECRET, None, false);
     let principal =
         cleverhans_webhook::seams::session_principal("s_conformance", default_principal());
     let mut session = Session::new(principal);
@@ -247,6 +257,7 @@ pub async fn run_agent_vector_via_webhooks(
             }
         }
     }
+    llm.check(vector.expect_llm.as_deref())?;
     if let Some(expected) = &vector.executions {
         let actual: Vec<ExecutionExpectation> =
             host.executions.lock().expect("execution log").clone();
@@ -276,7 +287,7 @@ pub async fn run_service_vector(fixture: &Fixture, vector: &ServiceVector) -> Re
         "127.0.0.1:0",
     )
     .await;
-    let (agent, client) = build_webhook_agent(
+    let (agent, client, _llm) = build_webhook_agent(
         fixture,
         &vector.llm,
         &host,

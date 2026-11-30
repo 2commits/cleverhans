@@ -2,7 +2,7 @@
 //! fixture data into a runnable [`Agent`].
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,8 +16,8 @@ use cleverhans_core::error::{HandlerError, LlmError};
 use cleverhans_core::registry::RegistryBuilder;
 use cleverhans_core::schema::RegistrySchema;
 use cleverhans_core::seams::{
-    ActionHandler, AuthzDecision, AuthzResolver, CompletionItem, CompletionRequest, DryRunHandler,
-    LlmProvider, SlotBuilder,
+    ActionHandler, AuthzDecision, AuthzResolver, ChatRole, CompletionItem, CompletionRequest,
+    DryRunHandler, LlmProvider, SlotBuilder, ViewReader,
 };
 
 // Moved to their single home in `cleverhans-core`; re-exported here so
@@ -41,6 +41,53 @@ pub struct Fixture {
     pub registry: RegistrySchema,
     /// Seam scripts keyed by action ID. Every action MUST have an entry.
     pub scripts: BTreeMap<String, ActionScript>,
+    /// View reader scripts keyed by view ID (spec §4.4, §9.9). Every view
+    /// of the registry MUST have an entry.
+    #[serde(default)]
+    pub views: BTreeMap<String, ViewScript>,
+}
+
+impl Fixture {
+    /// Whether the fixture's registry declares at least one view. Runners
+    /// whose binding has no view readers skip such fixtures, visibly.
+    #[must_use]
+    pub fn declares_views(&self) -> bool {
+        !self.registry.views.is_empty()
+    }
+}
+
+/// Scripted seam behavior for one view: what its reader returns.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewScript {
+    /// Reader behavior, by call count like `dry_run`.
+    pub read: ReadScript,
+}
+
+/// One reader behavior.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadBehavior {
+    /// Succeed with this data.
+    Return(Value),
+    /// Fail with `HandlerError::Rejected`.
+    Fail(String),
+}
+
+/// A single reader behavior, or a per-call sequence with `then` as the
+/// tail — the same call-count semantics as [`DryRunScript`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ReadScript {
+    /// Same behavior on every call.
+    One(ReadBehavior),
+    /// Indexed by call count, falling back to `then`.
+    Sequence {
+        /// Behavior for call *n*.
+        sequence: Vec<ReadBehavior>,
+        /// Behavior after the sequence is exhausted.
+        then: ReadBehavior,
+    },
 }
 
 /// Scripted seam behaviors for one action.
@@ -160,6 +207,73 @@ pub struct ExecutionExpectation {
     pub params: JsonMap,
 }
 
+/// An expected view read: the reader of `view_id` ran with these params.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReadExpectation {
+    /// The view whose reader ran.
+    pub view_id: String,
+    /// The exact params the reader received.
+    pub params: JsonMap,
+}
+
+/// Assertions over one model invocation's request (`expect_llm`). Every
+/// field is optional; an empty object asserts only that the invocation
+/// happened.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmExpectation {
+    /// The exact set of tool names offered, in any order.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// Each string occurs in the content of at least one message whose
+    /// role is not `system`, and in no `system` message: data shown to the
+    /// model apart from its instructions.
+    #[serde(default)]
+    pub shown: Vec<String>,
+    /// Each string occurs in no message of the request.
+    #[serde(default)]
+    pub not_shown: Vec<String>,
+}
+
+impl LlmExpectation {
+    /// Checks one recorded request.
+    ///
+    /// # Errors
+    ///
+    /// A description of the first assertion that fails.
+    pub fn check(&self, request: &CompletionRequest) -> Result<(), String> {
+        if let Some(tools) = &self.tools {
+            let mut want: Vec<&str> = tools.iter().map(String::as_str).collect();
+            let mut got: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+            want.sort_unstable();
+            got.sort_unstable();
+            if want != got {
+                return Err(format!("tools: expected {want:?}, offered {got:?}"));
+            }
+        }
+        let in_role = |needle: &str, system: bool| {
+            request.messages.iter().any(|turn| {
+                (turn.role == ChatRole::System) == system && turn.content.contains(needle)
+            })
+        };
+        for needle in &self.shown {
+            if !in_role(needle, false) {
+                return Err(format!("shown: `{needle}` is in no non-system message"));
+            }
+            if in_role(needle, true) {
+                return Err(format!("shown: `{needle}` is in a system message"));
+            }
+        }
+        for needle in &self.not_shown {
+            if in_role(needle, false) || in_role(needle, true) {
+                return Err(format!("not_shown: `{needle}` was shown to the model"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Which loop drives the vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +323,14 @@ pub struct Vector {
     /// Exact ordered handler-invocation log; `[]` asserts nothing executed.
     #[serde(default)]
     pub executions: Option<Vec<ExecutionExpectation>>,
+    /// Exact ordered view-reader invocation log; `[]` asserts nothing was
+    /// read.
+    #[serde(default)]
+    pub view_reads: Option<Vec<ReadExpectation>>,
+    /// One entry per model invocation, in order: assertions over what the
+    /// model was shown. The count must match the invocations exactly.
+    #[serde(default)]
+    pub expect_llm: Option<Vec<LlmExpectation>>,
     /// Keep `done: false` chat deltas instead of dropping them.
     #[serde(default)]
     pub keep_deltas: bool,
@@ -224,10 +346,20 @@ pub struct Vector {
 /// `executions` assertion.
 pub type ExecutionLog = Arc<Mutex<Vec<ExecutionExpectation>>>;
 
+/// Recorded view-reader invocations, shared with the runner for the
+/// `view_reads` assertion.
+pub type ReadLog = Arc<Mutex<Vec<ReadExpectation>>>;
+
 /// Scripted [`LlmProvider`]: one item list per invocation, in order.
-/// Exhaustion is a loud scripting error, not a silent decline. Also the
-/// FFI bindings' `{"provider": "scripted"}` implementation.
-pub struct ScriptedLlm(Mutex<VecDeque<Vec<CompletionItem>>>);
+/// Exhaustion is a loud scripting error, not a silent decline: the call
+/// fails, and [`ScriptedLlm::exhausted`] tells the runner. Records every
+/// request for `expect_llm`. Also the FFI bindings' `{"provider":
+/// "scripted"}` implementation.
+pub struct ScriptedLlm {
+    turns: Mutex<VecDeque<Vec<CompletionItem>>>,
+    requests: Mutex<Vec<CompletionRequest>>,
+    exhausted: AtomicBool,
+}
 
 impl ScriptedLlm {
     /// Builds a provider from scripted turns.
@@ -237,24 +369,77 @@ impl ScriptedLlm {
             .iter()
             .map(|items| items.iter().map(|item| item.clone().into()).collect())
             .collect();
-        Self(Mutex::new(turns))
+        Self {
+            turns: Mutex::new(turns),
+            requests: Mutex::new(Vec::new()),
+            exhausted: AtomicBool::new(false),
+        }
+    }
+
+    /// Every request received so far, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().expect("llm requests lock").clone()
+    }
+
+    /// Whether the implementation asked for more turns than were scripted.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::SeqCst)
+    }
+
+    /// The runner's checks on the model seam after a vector: the script
+    /// was never exhausted, and `expect_llm` has one entry per invocation,
+    /// each holding for its request. Turns left unconsumed are allowed: a
+    /// vector may script a turn that a correct implementation never asks
+    /// for (a session that ended, a request that fails first).
+    ///
+    /// # Errors
+    ///
+    /// A description of the first divergence.
+    pub fn check(&self, expect: Option<&[LlmExpectation]>) -> Result<(), String> {
+        let requests = self.requests();
+        if self.exhausted() {
+            return Err(format!(
+                "llm script exhausted: the implementation made {} model call(s), \
+                 the script has fewer turns",
+                requests.len()
+            ));
+        }
+        let Some(expect) = expect else {
+            return Ok(());
+        };
+        if expect.len() != requests.len() {
+            return Err(format!(
+                "expect_llm: expected {} model invocation(s), got {}",
+                expect.len(),
+                requests.len()
+            ));
+        }
+        for (index, (want, request)) in expect.iter().zip(&requests).enumerate() {
+            want.check(request)
+                .map_err(|err| format!("expect_llm[{index}]: {err}"))?;
+        }
+        Ok(())
     }
 }
 
 #[async_trait]
 impl LlmProvider for ScriptedLlm {
-    async fn complete(&self, _request: CompletionRequest) -> Result<Vec<CompletionItem>, LlmError> {
-        self.0
+    async fn complete(&self, request: CompletionRequest) -> Result<Vec<CompletionItem>, LlmError> {
+        self.requests
             .lock()
-            .expect("llm script lock")
-            .pop_front()
-            .ok_or_else(|| {
-                LlmError::Provider(
-                    "scripted llm exhausted — the script has fewer turns than the \
-                     implementation requests (scripting error)"
-                        .to_owned(),
-                )
-            })
+            .expect("llm requests lock")
+            .push(request);
+        let turn = self.turns.lock().expect("llm script lock").pop_front();
+        turn.ok_or_else(|| {
+            self.exhausted.store(true, Ordering::SeqCst);
+            LlmError::Provider(
+                "scripted llm exhausted — the script has fewer turns than the \
+                 implementation requests (scripting error)"
+                    .to_owned(),
+            )
+        })
     }
 }
 
@@ -334,19 +519,90 @@ impl DryRunHandler<VectorPrincipal> for ScriptedDryRun {
     }
 }
 
+struct ScriptedReader {
+    view_id: String,
+    script: ReadScript,
+    calls: AtomicUsize,
+    log: ReadLog,
+}
+
+#[async_trait]
+impl ViewReader<VectorPrincipal> for ScriptedReader {
+    async fn read(
+        &self,
+        params: &JsonMap,
+        _principal: &VectorPrincipal,
+    ) -> Result<Value, HandlerError> {
+        self.log
+            .lock()
+            .expect("read log lock")
+            .push(ReadExpectation {
+                view_id: self.view_id.clone(),
+                params: params.clone(),
+            });
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let behavior = match &self.script {
+            ReadScript::One(behavior) => behavior,
+            ReadScript::Sequence { sequence, then } => sequence.get(call).unwrap_or(then),
+        };
+        match behavior {
+            ReadBehavior::Return(data) => Ok(data.clone()),
+            ReadBehavior::Fail(message) => Err(HandlerError::Rejected(message.clone())),
+        }
+    }
+}
+
+/// A runnable agent assembled from a fixture, with the logs and the model
+/// script the runner checks afterwards.
+pub struct ScriptedAgent {
+    /// The agent under test.
+    pub agent: Arc<Agent<VectorPrincipal>>,
+    /// Handler invocations.
+    pub executions: ExecutionLog,
+    /// View-reader invocations.
+    pub reads: ReadLog,
+    /// The scripted model, with its recorded requests.
+    pub llm: Arc<ScriptedLlm>,
+}
+
 /// Assembles a runnable agent from a fixture and a vector's seam scripts.
 ///
 /// # Panics
 ///
-/// On fixture-authoring errors (action without a script entry, invalid
-/// registry) — loud failure is the point.
+/// On fixture-authoring errors (action or view without a script entry,
+/// invalid registry) — loud failure is the point.
 #[must_use]
-pub fn build_agent(
-    fixture: &Fixture,
-    vector: &Vector,
-) -> (Arc<Agent<VectorPrincipal>>, ExecutionLog) {
+pub fn build_agent(fixture: &Fixture, vector: &Vector) -> ScriptedAgent {
     let log: ExecutionLog = Arc::new(Mutex::new(Vec::new()));
+    let reads: ReadLog = Arc::new(Mutex::new(Vec::new()));
     let mut builder = RegistryBuilder::from_schema(fixture.registry.clone());
+    for def in &fixture.registry.views {
+        let script = fixture.views.get(&def.id).unwrap_or_else(|| {
+            panic!(
+                "fixture `{}` has no view script for `{}`",
+                fixture.name, def.id
+            )
+        });
+        builder = builder.attach_reader(
+            def.id.clone(),
+            ScriptedReader {
+                view_id: def.id.clone(),
+                script: script.read.clone(),
+                calls: AtomicUsize::new(0),
+                log: Arc::clone(&reads),
+            },
+        );
+    }
+    if let Some(stray) = fixture
+        .views
+        .keys()
+        .find(|id| !fixture.registry.views.iter().any(|def| &def.id == *id))
+    {
+        panic!(
+            "fixture `{}` scripts `{stray}`, which is not a view of its registry",
+            fixture.name
+        );
+    }
     for def in &fixture.registry.actions {
         let script = fixture
             .scripts
@@ -372,9 +628,10 @@ pub fn build_agent(
         );
     }
     let registry = builder.build().expect("fixture registry is valid");
+    let llm = Arc::new(ScriptedLlm::new(&vector.llm));
     let agent = Agent::new(
         Arc::new(registry),
-        Arc::new(ScriptedLlm::new(&vector.llm)),
+        Arc::clone(&llm) as Arc<dyn LlmProvider>,
         Arc::new(ScriptedAuthz {
             script: vector.authz.clone(),
             calls: AtomicUsize::new(0),
@@ -386,5 +643,10 @@ pub fn build_agent(
                 .expect("fixture registries map every context param"),
         ),
     );
-    (Arc::new(agent), log)
+    ScriptedAgent {
+        agent: Arc::new(agent),
+        executions: log,
+        reads,
+        llm,
+    }
 }

@@ -30,14 +30,32 @@
   form { display: flex; gap: 8px; margin-top: 12px; }
   input { flex: 1; padding: 8px 12px; border: 1px solid #e5e7eb; border-radius: 10px; font: inherit; }
   .error { color: #dc2626; font-size: .875rem; }
+  #suggest { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px; margin-bottom: 12px;
+             display: flex; flex-direction: column; gap: 8px; }
+  #suggest .row { display: flex; gap: 8px; align-items: center; }
+  #suggest button { font: inherit; padding: 6px 14px; border-radius: 10px; cursor: pointer;
+                    border: 1px solid #e5e7eb; background: transparent; }
+  #suggest .note { color: #6b7280; font-size: .875rem; margin: 0; }
+  .proposal .badge { color: #2563eb; font-size: .75rem; text-transform: uppercase; margin: 0 0 4px; }
 </style>
 </head>
 <body>
 <h1>CleverHans demo — documents</h1>
 <p style="color:#6b7280;font-size:.875rem">
   Context: viewing <strong>doc-1 “Q3 Planning”</strong>. Try “rename this to Q3 Roadmap”,
-  “publish this”, or “delete all drafts”.
+  “publish this”, or “delete all drafts”. The assistant is shown the open document and the
+  document list, so you can also ask “which documents are drafts?”.
 </p>
+<div id="suggest">
+  <div class="row">
+    <button type="button" id="suggest-title">Suggest title</button>
+    <input id="title-draft" placeholder="A suggested title appears here as a draft" autocomplete="off" />
+  </div>
+  <div class="row">
+    <button type="button" id="suggest-review">Suggest next step</button>
+  </div>
+  <p class="note" id="suggest-note">Suggestions are drafts and proposals. Nothing changes until you act.</p>
+</div>
 <div id="log"></div>
 <form id="composer">
   <input id="draft" placeholder="Ask the assistant…" autocomplete="off" />
@@ -48,10 +66,14 @@
   const ws = new WebSocket(`ws://${location.host}/agent`);
   const send = (event) => ws.send(JSON.stringify(event));
   let clientMsg = 0;
+  let requestSeq = 0;
 
+  // `views` names the registered views a chat turn reads (spec §4.4). The
+  // agent reads them as this user; naming one grants nothing.
   ws.addEventListener("open", () => {
     send({ type: "init", spec_version: "0.1.0-draft",
-           context: { route: "/documents/doc-1", selected_record_id: "doc-1", view_type: "detail" } });
+           context: { route: "/documents/doc-1", selected_record_id: "doc-1", view_type: "detail",
+                      views: ["document.open", "documents.list"] } });
   });
 
   const el = (tag, className, text) => {
@@ -65,9 +87,38 @@
   const assistant = new Map(); // msg_id -> node (delta accumulation)
   const proposals = new Map(); // proposal_id -> node
 
+  const suggestPanel = document.getElementById("suggest");
+  const suggestNote = document.getElementById("suggest-note");
+  const titleDraft = document.getElementById("title-draft");
+
+  // A suggestion point only needs its ID (spec §4.5); the request_id ties
+  // the result, and any proposals, to this request.
+  function requestSuggestion(suggestionId) {
+    suggestNote.textContent = "Asking…";
+    send({ type: "request_suggestion", suggestion_id: suggestionId, request_id: `rq-${++requestSeq}` });
+  }
+  document.getElementById("suggest-title").onclick = () => requestSuggestion("document.title.suggest");
+  document.getElementById("suggest-review").onclick = () => requestSuggestion("document.review.suggest");
+
+  // Exactly one suggestion_result closes each request (spec §6.3). A value
+  // is a draft: it goes into the field and is not applied.
+  function suggestionResult(r) {
+    if (r.status === "suggested" && r.value !== undefined && r.value !== null) {
+      titleDraft.value = String(r.value);
+      suggestNote.textContent = "Draft title, not applied. Edit it, then ask: “rename this to …”.";
+    } else if (r.status === "suggested") {
+      suggestNote.textContent = `Suggested ${r.proposal_ids.length} step(s) below. Confirm or reject.`;
+    } else if (r.status === "failed") {
+      suggestNote.textContent = `No suggestion: ${r.note ?? "the request failed"}`;
+    } else {
+      suggestNote.textContent = `Nothing to suggest${r.note ? `: ${r.note}` : "."}`;
+    }
+  }
+
   function renderProposal(p) {
     const box = el("div", "proposal");
     box.dataset.state = "validated";
+    if (p.request_id) box.append(el("p", "badge", "Suggested"));
     box.append(el("h3", "", p.slots.title ?? p.action_id));
     if (p.slots.detail) box.append(el("p", "detail", p.slots.detail));
     if (p.preview) {
@@ -88,6 +139,8 @@
         + (result ? ` — ${JSON.stringify(result)}` : "");
     };
     proposals.set(p.proposal_id, box);
+    // A proposal from a suggestion request renders at its suggestion point.
+    if (p.request_id) { suggestPanel.append(box); return; }
     log.append(box); scroll();
   }
 
@@ -101,6 +154,7 @@
         scroll(); break;
       }
       case "action_proposal": renderProposal(event); break;
+      case "suggestion_result": suggestionResult(event); break;
       case "proposal_state_changed": {
         const node = proposals.get(event.proposal_id);
         if (node) node.update(event.state, event.reason, event.result);

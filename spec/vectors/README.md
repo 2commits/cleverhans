@@ -11,7 +11,7 @@ Runners in this repo: `crates/cleverhans-conformance` (agent + binding
 layers, Rust reference implementation) and
 `typescript/cleverhans-react/test/conformance.test.ts` (client layer).
 Third-party implementations and FFI bindings are expected to run the same
-files.
+files. See [Runner support](#runner-support) for what each runner checks.
 
 ## Layout
 
@@ -39,32 +39,75 @@ A vector's `name` must equal its file stem.
       "slots":    { "<slot>": {"const": <json>} | {"param": "<name>"}
                              | {"preview": "summary"} }
     }
+  },
+  "views": {                                   // optional
+    "<view_id>": {
+      "read": {"return": <json>} | {"fail": "<msg>"}
+              | {"sequence": [<behavior>...], "then": <behavior>}
+    }
   }
 }
 ```
 
 Seam scripts live beside — not inside — the registry document: the document
-rejects unknown fields by design. Every action must have a script entry.
-`sequence` forms are indexed by call count (propose-time, confirm-time, …),
-falling back to `then`.
+rejects unknown fields by design. Every action must have a script entry,
+and every view of the registry (spec §4.4) must have a `views` entry; an
+entry for an ID that is not a view is an authoring error. `read` is the
+view reader (spec §9.9): `return` is the data it computes, `fail` a reader
+error (the view is not shown). `sequence` forms are indexed by call count
+(propose-time, confirm-time, …; for a reader, the first read, the second
+read, …), falling back to `then`. Call counts run over the whole vector.
+
+Fixtures: `co-buyer` (actions only), `notes` (actions and suggestion
+points, no views), `notes-views` (views, and suggestion points that read
+them).
 
 ## Agent/binding vectors (`cases/`)
 
 Common fields: `name`, `description`, `spec` (section refs), `layer`
 (`"agent"` | `"binding"`), `fixture`, `llm`, `authz`, optional `executions`,
-`keep_deltas`, `ignore_types`, `bindings`.
+`view_reads`, `expect_llm`, `keep_deltas`, `ignore_types`, `bindings`.
 
 - `llm` — one array of items per LLM invocation, in order:
   `{"text": "..."}` or `{"tool_call": {"name": "...", "arguments": {...}}}`.
   Script exhaustion is a vector-authoring error the runner must surface
-  loudly, not a decline.
+  loudly, not a decline: the vector fails, even when the implementation
+  turned the failed call into an event the `expect` list accepts (a
+  suggestion request reports a provider failure as `failed`). Turns left
+  unconsumed are allowed; a vector can script a turn a correct
+  implementation never asks for. Runners configure the agent with a bound
+  of two validation retries per turn or suggestion request (spec §5), so a
+  turn makes at most three model calls.
 - `authz` — `{"default": "allow" | {"deny": "<reason>"}}` or
   `{"sequence": [...], "then": ...}` indexed by call count. The sequence form
   scripts propose-allow/confirm-deny for §7.3 revalidation vectors.
 - `executions` — the exact ordered list of handler invocations
   (`{"action_id", "params"}`) the vector must cause. `[]` asserts nothing
   executed — this is how §12.3 ("a proposal MUST NOT execute anything") and
-  §12.8 (stale confirm) are asserted negatively.
+  §12.8 (stale confirm) are asserted negatively. Every value-point vector
+  asserts `[]`: a suggested value is not applied (§12.18).
+- `view_reads` — the exact ordered list of view-reader invocations
+  (`{"view_id", "params"}`, params exactly as the reader received them).
+  `[]` asserts nothing was read. This is how "a denied view is not read"
+  and "a named ID that is not a registered view is not read" (§4.4) are
+  asserted.
+- `expect_llm` — what the model was shown: one entry per model
+  invocation, in order, and the count must match the invocations exactly
+  (`[]` asserts no model call). Each entry is an object with optional
+  fields, all checked against that invocation's request (its messages,
+  each a role and a text content, and its tool list):
+  - `tools` — the exact set of tool names offered, in any order.
+  - `shown` — each string occurs in the content of at least one message
+    whose role is not `system`, and in no `system` message. This is how
+    "view data is shown apart from the system instructions" (§4.4) is
+    asserted.
+  - `not_shown` — each string occurs in no message.
+
+  `{}` asserts only that the invocation happened. Matching is plain,
+  case-sensitive substring search over message text. Choose strings that
+  survive JSON string encoding unchanged (letters, digits, spaces), since
+  view data reaches the model as JSON. Do not use strings that also occur
+  in the implementation's own instructions or context summary.
 
 **Agent layer** drives envelope events through the implementation's
 per-event handler. `steps` alternate:
@@ -182,6 +225,20 @@ Drive a client session implementation over an in-memory transport. `steps`:
    summaries) unless the text came verbatim from the vector's own `llm`
    script — matchers for conversational declines assert only
    `{"type": "chat_message", "done": true}`.
+
+## Runner support
+
+| Runner | Fixtures with views | `expect_llm` and script exhaustion | `view_reads` |
+|---|---|---|---|
+| Rust agent and binding layers (`crates/cleverhans-conformance/tests/conformance.rs`) | run | checked | checked |
+| Rust webhook re-run (`tests/webhook_conformance.rs`, agent layer through the §14 seams) | skipped, one `[SKIP]` line per vector: the §14 contract has no view reader | checked | n/a |
+| Node (`typescript/cleverhans-node/__test__/conformance.spec.ts`) | skipped with `it.skip`, the reason in the test name | not checked | n/a |
+| Python (`python/cleverhans-hitl/tests/test_conformance.py`) | skipped with `pytest.mark.skip` and a reason | not checked | n/a |
+
+The Node and Python bindings refuse a registry that declares views: they
+have no reader callback yet. Their scripted model runs inside the native
+binding, so they cannot see its requests; the Rust runners check the same
+vectors' `expect_llm`.
 
 ## Per-binding directives
 

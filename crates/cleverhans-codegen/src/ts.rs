@@ -9,10 +9,14 @@
 //! - `ActionParamsMap` / `BlockSlotsMap` lookup interfaces keyed by ID
 //! - an `ACTIONS` metadata const (`blockType`, `mutates`) for the block
 //!   router and UI affordances
+//!
+//! [`typescript_schema_module`] takes the whole document and adds, when the
+//! document has them, `ViewId` and `SuggestionId` string-literal unions.
 
 use std::fmt::Write as _;
 
 use cleverhans_core::registry::{ActionDef, BlockDef, ParamSource, ValueType};
+use cleverhans_core::schema::RegistrySchema;
 
 use crate::pascal_ident;
 
@@ -148,9 +152,39 @@ pub fn typescript_module<'a>(
     out
 }
 
+/// Renders the full generated TypeScript module for a registry document.
+///
+/// The output is [`typescript_module`] for the document's actions and
+/// blocks, followed by a `ViewId` union when the document has views and a
+/// `SuggestionId` union when it has suggestion points. A document with
+/// neither yields exactly the [`typescript_module`] output. IDs are emitted
+/// in document order; an exported schema is ID-sorted.
+#[must_use]
+pub fn typescript_schema_module(schema: &RegistrySchema) -> String {
+    let mut out = typescript_module(&schema.actions, &schema.blocks);
+    if !schema.views.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "\n/** View IDs of the registry (spec §4.4). */\nexport type ViewId = {};",
+            union_of(schema.views.iter().map(|v| v.id.clone()))
+        );
+    }
+    if !schema.suggestions.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "\n/** Suggestion point IDs of the registry, as sent in `RequestSuggestion` (spec §4.5). */\n\
+             export type SuggestionId = {};",
+            union_of(schema.suggestions.iter().map(|s| s.id.clone()))
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use cleverhans_core::registry::{ParamSpec, SlotSpec};
+    use std::collections::BTreeMap;
+
+    use cleverhans_core::registry::{ParamSpec, SlotSpec, SuggestionDef, ViewDef};
 
     use super::*;
 
@@ -260,6 +294,63 @@ mod tests {
                 "export interface ConfirmSlots {\n  title: string;\n  detail?: string;\n}"
             ),
             "missing slots interface in:\n{module}"
+        );
+    }
+
+    fn deal_view() -> ViewDef {
+        ViewDef {
+            id: "deal.summary".to_owned(),
+            description: "The open deal".to_owned(),
+            params: Vec::new(),
+            authz_key: "deal".to_owned(),
+        }
+    }
+
+    fn title_suggestion() -> SuggestionDef {
+        SuggestionDef {
+            id: "deal.titleSuggestion".to_owned(),
+            description: "Suggest a title".to_owned(),
+            views: vec!["deal.summary".to_owned()],
+            value: Some(ValueType::String),
+            actions: None,
+        }
+    }
+
+    fn schema(views: Vec<ViewDef>, suggestions: Vec<SuggestionDef>) -> RegistrySchema {
+        RegistrySchema {
+            schema_uri: None,
+            spec_version: cleverhans_core::SPEC_VERSION.to_owned(),
+            blocks: vec![confirm_block()],
+            actions: vec![remove_action()],
+            views,
+            suggestions,
+            context_params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn schema_module_emits_view_and_suggestion_id_unions() {
+        let module = typescript_schema_module(&schema(vec![deal_view()], vec![title_suggestion()]));
+
+        assert!(
+            module.contains(
+                "/** View IDs of the registry (spec §4.4). */\nexport type ViewId = \"deal.summary\";"
+            ),
+            "missing ViewId union in:\n{module}"
+        );
+        assert!(
+            module.contains("export type SuggestionId = \"deal.titleSuggestion\";"),
+            "missing SuggestionId union in:\n{module}"
+        );
+    }
+
+    #[test]
+    fn schema_module_without_views_or_suggestions_equals_typescript_module() {
+        let document = schema(Vec::new(), Vec::new());
+
+        assert_eq!(
+            typescript_schema_module(&document),
+            typescript_module(&document.actions, &document.blocks)
         );
     }
 }

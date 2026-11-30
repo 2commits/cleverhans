@@ -10,7 +10,7 @@
 
 use std::process::ExitCode;
 
-use cleverhans_codegen::{python_module, rust_module, typescript_module};
+use cleverhans_codegen::{python_schema_module, rust_schema_module, typescript_schema_module};
 use cleverhans_core::schema::RegistrySchema;
 
 struct Args {
@@ -66,25 +66,17 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|err| format!("read {}: {err}", args.schema))?;
     let schema = RegistrySchema::from_json(&json).map_err(|err| err.to_string())?;
 
-    let ts_module = typescript_module(&schema.actions, &schema.blocks);
+    let ts_module = typescript_schema_module(&schema);
     match &args.ts {
         Some(path) => emit(path, &ts_module, args.check)?,
         None if args.py.is_none() && args.rs.is_none() && !args.check => print!("{ts_module}"),
         None => {}
     }
     if let Some(path) = &args.py {
-        emit(
-            path,
-            &python_module(&schema.actions, &schema.blocks),
-            args.check,
-        )?;
+        emit(path, &python_schema_module(&schema), args.check)?;
     }
     if let Some(path) = &args.rs {
-        emit(
-            path,
-            &rust_module(&schema.actions, &schema.blocks),
-            args.check,
-        )?;
+        emit(path, &rust_schema_module(&schema), args.check)?;
     }
     Ok(())
 }
