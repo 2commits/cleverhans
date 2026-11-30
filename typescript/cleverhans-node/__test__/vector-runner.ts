@@ -1,14 +1,23 @@
 /**
  * Node port of the conformance runner (spec/vectors/README.md). Handlers,
- * dry-runs, and authz are JS callbacks so the vectors exercise the napi
- * bridge itself; slot content goes through the declarative table the
- * binding supports.
+ * dry-runs, view readers, authz and the model are JS callbacks so the
+ * vectors exercise the napi bridge itself; slot content goes through the
+ * declarative table the binding supports. The model is scripted here, not
+ * in the binding, so the runner sees every request (`expect_llm`) and
+ * notices script exhaustion.
  */
 
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { Agent, type JsonObject, Rejected, type ServerEvent, type SlotTable } from "../src/index";
+import {
+  Agent,
+  type JsonObject,
+  Rejected,
+  type ServerEvent,
+  type SlotTable,
+  type ViewReader,
+} from "../src/index";
 
 const VECTORS = path.join(__dirname, "../../../spec/vectors");
 
@@ -152,16 +161,25 @@ function behaviorAt(script: Script, call: number): any {
   return call < script.sequence.length ? script.sequence[call] : script.then;
 }
 
-export function buildAgent(fixture: Script, vector: Script): { agent: Agent; executions: JsonObject[] } {
-  const executions: JsonObject[] = [];
+/** What a built agent records for the checks after the last step. */
+export interface Recorded {
+  executions: JsonObject[];
+  viewReads: JsonObject[];
+  llmRequests: JsonObject[];
+  llmExhausted: boolean;
+}
+
+export function buildAgent(fixture: Script, vector: Script): { agent: Agent; recorded: Recorded } {
+  const recorded: Recorded = { executions: [], viewReads: [], llmRequests: [], llmExhausted: false };
   const handlers: Record<string, any> = {};
   const dryRuns: Record<string, any> = {};
   const slotBuilders: Record<string, SlotTable> = {};
+  const viewReaders: Record<string, ViewReader> = {};
 
   for (const action of fixture.registry.actions) {
     const script = fixture.scripts[action.id];
     handlers[action.id] = async (params: JsonObject) => {
-      executions.push({ action_id: action.id, params });
+      recorded.executions.push({ action_id: action.id, params });
       if ("fail" in script.handler) {
         throw new Rejected(script.handler.fail);
       }
@@ -183,6 +201,29 @@ export function buildAgent(fixture: Script, vector: Script): { agent: Agent; exe
     }
   }
 
+  // Every view of the registry has a script, and every script names a view.
+  const views: Script[] = fixture.registry.views ?? [];
+  for (const id of Object.keys(fixture.views ?? {})) {
+    if (!views.some((view) => view.id === id)) {
+      throw new Error(`fixture ${fixture.name} scripts ${id}, which is not a view of its registry`);
+    }
+  }
+  for (const view of views) {
+    const script = fixture.views?.[view.id];
+    if (!script) {
+      throw new Error(`fixture ${fixture.name} has no view script for ${view.id}`);
+    }
+    let calls = 0;
+    viewReaders[view.id] = async (params) => {
+      recorded.viewReads.push({ view_id: view.id, params });
+      const behavior = "sequence" in script.read ? behaviorAt(script.read, calls++) : script.read;
+      if ("fail" in behavior) {
+        throw new Rejected(behavior.fail);
+      }
+      return behavior.return;
+    };
+  }
+
   const authzScript = vector.authz ?? { default: "allow" };
   let authzCalls = 0;
   const authorize = async () => {
@@ -190,15 +231,86 @@ export function buildAgent(fixture: Script, vector: Script): { agent: Agent; exe
     return behavior === "allow" ? null : behavior.deny;
   };
 
+  // The scripted model: one item list per invocation, in order. Exhaustion
+  // fails the call and is reported by the runner, not taken as a decline.
+  const turns: unknown[][] = [...(vector.llm ?? [])];
+  const llm = (request: JsonObject) => {
+    recorded.llmRequests.push(request);
+    const turn = turns.shift();
+    if (turn === undefined) {
+      recorded.llmExhausted = true;
+      throw new Error("scripted llm exhausted (scripting error)");
+    }
+    return turn;
+  };
+
   const agent = new Agent({
     registry: fixture.registry,
     handlers,
     dryRuns,
     slotBuilders,
+    viewReaders,
     authorize,
-    llm: { provider: "scripted", script: vector.llm ?? [] },
+    llm,
   });
-  return { agent, executions };
+  return { agent, recorded };
+}
+
+/** `expect_llm` for one request (README "Agent/binding vectors"). */
+function checkLlmRequest(want: Script, request: JsonObject, at: string): void {
+  const messages = request.messages as { role: string; content: string }[];
+  const tools = request.tools as { name: string }[];
+  if (want.tools !== undefined) {
+    const expected = [...(want.tools as string[])].sort();
+    const offered = tools.map((tool) => tool.name).sort();
+    if (!deepEqual(expected, offered)) {
+      throw new Error(`${at}: tools: expected ${JSON.stringify(expected)}, offered ${JSON.stringify(offered)}`);
+    }
+  }
+  const inRole = (needle: string, system: boolean) =>
+    messages.some((message) => (message.role === "system") === system && message.content.includes(needle));
+  for (const needle of (want.shown ?? []) as string[]) {
+    if (!inRole(needle, false)) {
+      throw new Error(`${at}: shown: \`${needle}\` is in no non-system message`);
+    }
+    if (inRole(needle, true)) {
+      throw new Error(`${at}: shown: \`${needle}\` is in a system message`);
+    }
+  }
+  for (const needle of (want.not_shown ?? []) as string[]) {
+    if (inRole(needle, false) || inRole(needle, true)) {
+      throw new Error(`${at}: not_shown: \`${needle}\` was shown to the model`);
+    }
+  }
+}
+
+/** The checks after the last step: the model script, `expect_llm`, `view_reads`, `executions`. */
+function checkSeams(vector: Script, recorded: Recorded): void {
+  if (recorded.llmExhausted) {
+    throw new Error(
+      `llm script exhausted: the implementation made ${recorded.llmRequests.length} model call(s), the script has fewer turns`,
+    );
+  }
+  if (vector.expect_llm != null) {
+    if (vector.expect_llm.length !== recorded.llmRequests.length) {
+      throw new Error(
+        `expect_llm: expected ${vector.expect_llm.length} model invocation(s), got ${recorded.llmRequests.length}`,
+      );
+    }
+    vector.expect_llm.forEach((want: Script, index: number) =>
+      checkLlmRequest(want, recorded.llmRequests[index]!, `expect_llm[${index}]`),
+    );
+  }
+  if (vector.view_reads != null && !deepEqual(recorded.viewReads, vector.view_reads)) {
+    throw new Error(
+      `view_reads diverge: expected ${JSON.stringify(vector.view_reads)}, got ${JSON.stringify(recorded.viewReads)}`,
+    );
+  }
+  if (vector.executions != null && !deepEqual(recorded.executions, vector.executions)) {
+    throw new Error(
+      `executions diverge: expected ${JSON.stringify(vector.executions)}, got ${JSON.stringify(recorded.executions)}`,
+    );
+  }
 }
 
 // --- the runner -----------------------------------------------------------
@@ -213,7 +325,7 @@ function normalize(events: ServerEvent[], vector: Script): ServerEvent[] {
 }
 
 export async function runVector(fixture: Script, vector: Script): Promise<void> {
-  const { agent, executions } = buildAgent(fixture, vector);
+  const { agent, recorded } = buildAgent(fixture, vector);
   const session = agent.session({ vector: vector.name });
   const bindings: Bindings = new Map();
 
@@ -248,9 +360,5 @@ export async function runVector(fixture: Script, vector: Script): Promise<void> 
     matchEvents(vector.expect, normalize(actual, vector), bindings);
   }
 
-  if (vector.executions != null && !deepEqual(executions, vector.executions)) {
-    throw new Error(
-      `executions diverge: expected ${JSON.stringify(vector.executions)}, got ${JSON.stringify(executions)}`,
-    );
-  }
+  checkSeams(vector, recorded);
 }

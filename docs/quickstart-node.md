@@ -68,6 +68,14 @@ by default, which is that name, so the code above works as is; with your own
 and read the token from `request.headers["sec-websocket-protocol"]` in
 `authenticate`.
 
+A registry that declares views (spec §4.4) needs one reader per view, by
+view ID: `viewReaders: { "doc.open": async (params, principal) => ({ title,
+text }) }`. It is your own read path, under the user's permissions. A reader
+that throws is a failed read: the view is not shown, and nothing of the
+error reaches the model. See
+[Views and suggestion points](views-and-suggestions.md). This binding has no
+mandate seam (§9.8); `authorize` alone decides.
+
 Runnable reference: [`typescript/node-demo`](../typescript/node-demo)
 (`node src/server.ts`, plus a no-network scripted flow in `src/smoke.ts`).
 

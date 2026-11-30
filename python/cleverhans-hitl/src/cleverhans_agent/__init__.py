@@ -11,6 +11,7 @@ Usage sketch::
         registry="registry.json",             # path, JSON string, or dict
         handlers={"doc.publish": publish},    # async (params, principal)
         dry_runs={"doc.publish": publish_dry_run},
+        view_readers={"doc.open": read_open_doc},  # one per view, if any
         authorize=authorize,                  # None/True allow, str deny
         llm={"provider": "anthropic", "api_key": ...},
     )
@@ -135,7 +136,14 @@ class Agent:
         authorize: Callable[..., Any] | None = None,
         resolve_context_param: Callable[..., Any] | None = None,
         config: Mapping[str, Any] | None = None,
+        view_readers: Mapping[str, Callable[..., Any]] | None = None,
     ) -> None:
+        """``view_readers`` holds one reader per view ID (spec §4.4, §9.9):
+        ``(params, principal) -> data``, sync or ``async def``, the app's
+        own read path under the principal's data-access rules. An
+        exception, :class:`Rejected` included, is a reader failure: the view
+        is not shown for this turn and nothing of the error reaches the
+        model."""
         llm_spec_json = json.dumps(llm) if isinstance(llm, Mapping) else None
         llm_callable = None if isinstance(llm, Mapping) else llm
         self._native = PyAgent(
@@ -149,6 +157,7 @@ class Agent:
             llm_callable,
             resolve_context_param,
             json.dumps(config) if config else None,
+            view_readers=dict(view_readers) if view_readers else None,
         )
 
     def session(self, principal: Mapping[str, Any]) -> Session:

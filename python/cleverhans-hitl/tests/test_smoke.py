@@ -1,9 +1,11 @@
 """Bridge smoke tests beyond the shared vectors: exception mapping, custom
-LLM callables, sync callables, concurrent sessions."""
+LLM callables, sync callables, concurrent sessions, view readers."""
 
 from __future__ import annotations
 
 import asyncio
+
+import pytest
 
 import cleverhans_agent
 
@@ -252,3 +254,114 @@ def test_concurrent_sessions_do_not_interfere():
 
     assert events_a[-1]["result"] == {"by": "a"}
     assert events_b[-1]["result"] == {"by": "b"}
+
+
+VIEWS_REGISTRY = {
+    **REGISTRY,
+    "views": [
+        {
+            "id": "record.summary",
+            "description": "The selected record: title and status",
+            "params": [
+                {"name": "recordId", "type": "string", "source": "context", "required": True}
+            ],
+            "authz_key": "record.read",
+        }
+    ],
+}
+INIT_WITH_VIEW = {**INIT, "context": {**INIT["context"], "views": ["record.summary"]}}
+
+
+def ask_with_view(reader):
+    """One chat turn with the view in context; returns the events and the
+    text of every message the model was shown."""
+    requests = []
+
+    async def llm(request):
+        requests.append(request)
+        return [{"text": "It is the quarterly plan."}]
+
+    async def handler(params, principal):
+        return {}
+
+    async def dry_run(params, principal):
+        return {"affected_count": 1}
+
+    async def main():
+        agent = cleverhans_agent.Agent(
+            registry=VIEWS_REGISTRY,
+            handlers={"record.touch": handler},
+            dry_runs={"record.touch": dry_run},
+            view_readers={"record.summary": reader},
+            llm=llm,
+        )
+        session = agent.session({"user_id": "alex"})
+        await session.handle_collect(INIT_WITH_VIEW)
+        return await session.handle_collect(ASK)
+
+    events = asyncio.run(main())
+    shown = ["\n".join(m["content"] for m in request["messages"]) for request in requests]
+    return events, shown
+
+
+def test_a_view_is_read_as_the_principal_and_shown_to_the_model():
+    reads = []
+
+    async def reader(params, principal):
+        reads.append((params, principal))
+        return {"title": "Quarterly plan", "status": "draft"}
+
+    events, shown = ask_with_view(reader)
+
+    assert reads == [({"recordId": "r-1"}, {"user_id": "alex"})]
+    assert len(shown) == 1 and "Quarterly plan" in shown[0]
+    assert events[-1] == {**events[-1], "type": "chat_message", "done": True}
+
+
+def test_a_sync_reader_works_too():
+    def reader(params, principal):
+        return {"title": "Quarterly plan"}
+
+    _, shown = ask_with_view(reader)
+
+    assert "Quarterly plan" in shown[0]
+
+
+@pytest.mark.parametrize("error", [cleverhans_agent.Rejected, RuntimeError])
+def test_a_failing_reader_is_not_shown_and_its_error_does_not_reach_the_model(error):
+    async def reader(params, principal):
+        raise error("store unavailable")
+
+    events, shown = ask_with_view(reader)
+
+    assert len(shown) == 1
+    assert "store unavailable" not in shown[0]
+    assert "<view id=" not in shown[0]
+    assert events[-1] == {**events[-1], "type": "chat_message", "done": True}
+
+
+def test_a_view_without_a_reader_fails_construction_naming_the_view():
+    async def handler(params, principal):
+        return {}
+
+    with pytest.raises(ValueError, match="no view reader registered for view `record.summary`"):
+        cleverhans_agent.Agent(
+            registry=VIEWS_REGISTRY,
+            handlers={"record.touch": handler},
+            dry_runs={"record.touch": handler},
+            llm={"provider": "scripted", "script": []},
+        )
+
+
+def test_a_reader_that_matches_no_view_fails_construction_naming_it():
+    async def handler(params, principal):
+        return {}
+
+    with pytest.raises(ValueError, match="view_readers entry `record.history` matches no view"):
+        cleverhans_agent.Agent(
+            registry=REGISTRY,
+            handlers={"record.touch": handler},
+            dry_runs={"record.touch": handler},
+            view_readers={"record.history": handler},
+            llm={"provider": "scripted", "script": []},
+        )

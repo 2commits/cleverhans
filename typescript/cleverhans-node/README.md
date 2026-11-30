@@ -15,6 +15,7 @@ const agent = new Agent({
   registry: "registry.json",              // path, JSON string, or object
   handlers: { "doc.publish": publish },   // (params, principal) sync or async
   dryRuns: { "doc.publish": publishDryRun },
+  viewReaders: { "doc.open": readOpenDoc }, // one per view, if any
   authorize,                              // null/true allow, string denies
   llm: { provider: "anthropic", api_key: process.env.ANTHROPIC_API_KEY },
 });
@@ -38,5 +39,13 @@ new WebSocketServer({ port: 8788, path: "/agent" }).on("connection", (ws, reques
   resolves `true` once the session is over, and `session.closeCode` /
   `session.closeReason` say how to close.
 - Throw `Rejected` from a handler to decline as a business rule.
+- `viewReaders` — one reader per view ID (`ViewReader`: `(params,
+  principal)`, sync or async), the app's own read path under the user's
+  permissions. A view without a reader, or a reader for an ID that is not a
+  view, fails construction. A reader that throws is a failed read: the view
+  is not shown and nothing of the error reaches the model. See
+  [Views and suggestion points](../../docs/views-and-suggestions.md).
+- No mandate seam (spec §9.8) in this binding: view reads and proposals run
+  under your `authorize` alone.
 - `generateTypes(registry, target)` / `npx cleverhans-codegen` — registry →
   typed TS/Python/Rust modules, no Rust toolchain.
