@@ -6,3 +6,9 @@ export {
   type FloatPosition,
 } from "./float";
 export { HorseIcon, type HorseIconProps } from "./icon";
+export {
+  SuggestActions,
+  SuggestValue,
+  type SuggestActionsProps,
+  type SuggestValueProps,
+} from "./suggest";

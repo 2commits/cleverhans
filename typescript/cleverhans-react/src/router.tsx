@@ -65,20 +65,26 @@ export function BlockRouter<M extends Record<string, unknown>>(props: {
   );
 }
 
-/** Convenience: routes every pending proposal, in arrival order. */
+/**
+ * Convenience: routes every pending chat proposal, in arrival order. A
+ * proposal a suggestion request produced (`requestId` set) is left to its
+ * suggestion point (see `useSuggestion`).
+ */
 export function PendingProposals<M extends Record<string, unknown>>(props: {
   components: BlockComponents<M>;
 }): ReactNode {
   const { snapshot } = useAgentSession();
   return (
     <>
-      {snapshot.pending.map((view) => (
-        <BlockRouter
-          key={view.proposal.proposal_id}
-          proposalId={view.proposal.proposal_id}
-          components={props.components}
-        />
-      ))}
+      {snapshot.pending
+        .filter((view) => view.requestId === null)
+        .map((view) => (
+          <BlockRouter
+            key={view.proposal.proposal_id}
+            proposalId={view.proposal.proposal_id}
+            components={props.components}
+          />
+        ))}
     </>
   );
 }

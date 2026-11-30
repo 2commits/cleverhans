@@ -25,7 +25,22 @@ const session = new AgentSession(
 - `<BlockRouter components={...}>` — one component per registered block
   type; key it with your codegen'd `BlockSlotsMap` for typed slots.
 - `session.updateContext(...)` — call on navigation; the agent always knows
-  where the user is, and stale proposals expire.
+  where the user is, and stale proposals expire. `context.views` names the
+  registered views a chat turn reads.
+- `useSuggestion(suggestionId)` — one suggestion point: `request()`,
+  `pending`, `status` (`idle`, `pending`, `suggested`, `none`, `failed`),
+  `value`, `note`, `proposals`, `dismiss()`. The library never applies a
+  suggested value: your component puts it in its own field as a draft, and
+  the user saves through your app's normal path. Proposals of an action
+  suggestion carry `requestId`, are not anchored to a chat turn, and render
+  with `<BlockRouter>` at the point. `session.requestSuggestion(id)` and
+  `session.dismissSuggestion(requestId)` are the session-level calls.
+- A suggestion request does not change `busy` (the chat's signal);
+  `snapshot.suggesting` is the suggestions' own. The session keeps one view
+  per suggestion point: a new request replaces it, `dismissSuggestion`
+  removes it. A request without a result after `suggestionTimeoutMs`
+  (default 60 s) becomes `failed`, and an `error` with `recoverable: false`
+  fails every pending request.
 - Transport auth is your app's (cookie, subprotocol token, ticket URL); the
   envelope never carries credentials. `createWebSocketTransport(url,
   { protocols: [token] })` offers the binding's subprotocol `cleverhans.v0.1`

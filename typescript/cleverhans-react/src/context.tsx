@@ -7,7 +7,13 @@ import { createContext, useCallback, useContext, useMemo, useSyncExternalStore }
 import type { ReactNode } from "react";
 
 import type { AppContext } from "./envelope";
-import type { AgentSession, ProposalView, SessionSnapshot } from "./session";
+import type {
+  AgentSession,
+  ProposalView,
+  SessionSnapshot,
+  SuggestionStatus,
+  SuggestionView,
+} from "./session";
 
 const SessionContext = createContext<AgentSession | null>(null);
 
@@ -36,6 +42,10 @@ export interface AgentSessionHandle {
   updateContext: (context: AppContext) => void;
   confirm: (proposalId: string) => void;
   reject: (proposalId: string, reason?: string) => void;
+  /** Asks for a suggestion at a suggestion point; returns the `request_id`. */
+  requestSuggestion: (suggestionId: string) => string;
+  /** Forgets the view of a suggestion request. */
+  dismissSuggestion: (requestId: string) => void;
 }
 
 /** Live session state plus the client-event actions. */
@@ -49,6 +59,8 @@ export function useAgentSession(): AgentSessionHandle {
       updateContext: (context) => session.updateContext(context),
       confirm: (proposalId) => session.confirm(proposalId),
       reject: (proposalId, reason) => session.reject(proposalId, reason),
+      requestSuggestion: (suggestionId) => session.requestSuggestion(suggestionId),
+      dismissSuggestion: (requestId) => session.dismissSuggestion(requestId),
     }),
     [session, snapshot],
   );
@@ -76,3 +88,72 @@ export function useAgentProposal(proposalId: string): AgentProposalHandle {
   );
   return useMemo(() => ({ view, confirm, reject }), [view, confirm, reject]);
 }
+
+/** One suggestion point's latest request plus its actions. */
+export interface SuggestionHandle {
+  /** The view of the latest request for this point; `undefined` before a request or after `dismiss`. */
+  view: SuggestionView | undefined;
+  /** `"idle"` when there is no view, otherwise the view's status. */
+  status: SuggestionStatus | "idle";
+  /** True while the latest request waits for its result. */
+  pending: boolean;
+  /**
+   * The suggested value at a value point. Hand it to the user (put it in
+   * the field as a draft); library code never applies it (spec §12,
+   * invariant 18).
+   */
+  value: unknown;
+  /** The result's note, if any. */
+  note: string | undefined;
+  /** The proposals the latest request produced, in arrival order. */
+  proposals: readonly ProposalView[];
+  /** Sends a new request for this point; it replaces the current view. Returns the `request_id`. */
+  request: () => string;
+  /** Forgets the current view; does nothing without one. */
+  dismiss: () => void;
+}
+
+/**
+ * The common case of one suggestion point in a component (spec §4.5): the
+ * latest request for `suggestionId`, its proposals, and request/dismiss.
+ * The session keeps one view per point, so this is always the newest one.
+ */
+export function useSuggestion(suggestionId: string): SuggestionHandle {
+  const session = useSession();
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const view = snapshot.suggestions.find((s) => s.suggestionId === suggestionId);
+  const allProposals = snapshot.proposals;
+  const proposals = useMemo(() => {
+    if (!view || view.proposalIds.length === 0) {
+      return NO_PROPOSALS;
+    }
+    return view.proposalIds
+      .map((id) => allProposals.find((p) => p.proposal.proposal_id === id))
+      .filter((p): p is ProposalView => p !== undefined);
+  }, [view, allProposals]);
+  const request = useCallback(
+    () => session.requestSuggestion(suggestionId),
+    [session, suggestionId],
+  );
+  const requestId = view?.requestId;
+  const dismiss = useCallback(() => {
+    if (requestId !== undefined) {
+      session.dismissSuggestion(requestId);
+    }
+  }, [session, requestId]);
+  return useMemo(
+    () => ({
+      view,
+      status: view?.status ?? "idle",
+      pending: view?.status === "pending",
+      value: view?.value,
+      note: view?.note,
+      proposals,
+      request,
+      dismiss,
+    }),
+    [view, proposals, request, dismiss],
+  );
+}
+
+const NO_PROPOSALS: readonly ProposalView[] = [];

@@ -1863,14 +1863,18 @@ mod vectors {
     fn every_scripted_server_event_validates() {
         let validator = validator(&schema("server-event.json"));
         let known_states = serde_variants::<ProposalState>(json!("?"));
+        let known_statuses = serde_variants::<SuggestionStatus>(json!("?"));
         let known_types = serde_variants::<ServerEvent>(json!({"type": "?"}));
         let mut count = 0;
 
         for (path, vector) in vector_files("spec/vectors/client") {
             for (i, step) in vector["steps"].as_array().into_iter().flatten().enumerate() {
-                let Some(event) = step.get("server") else {
+                // A server step may echo a client-generated ID (a
+                // `request_id`) through `{"$ref": "NAME"}`.
+                let Some(event) = step.get("server").map(substitute_refs) else {
                     continue;
                 };
+                let event = &event;
                 let location = format!("{path} steps[{i}].server");
                 count += 1;
                 // A message type from a later envelope (spec §13): outside
@@ -1888,15 +1892,21 @@ mod vectors {
                 }
                 assert_valid(&validator, event, &location);
                 // The Rust reference reads every scripted event except a
-                // state outside spec §7: `ProposalState` is a closed enum,
-                // while the wire (and the schema) carry a plain string.
+                // state outside spec §7 or a suggestion status outside
+                // spec §6.3: `ProposalState` and `SuggestionStatus` are
+                // closed enums, while the wire (and the schema) carry a
+                // plain string.
                 let unknown_state = event["type"] == "proposal_state_changed"
                     && !event["state"]
                         .as_str()
                         .is_some_and(|state| known_states.contains(state));
+                let unknown_status = event["type"] == "suggestion_result"
+                    && !event["status"]
+                        .as_str()
+                        .is_some_and(|status| known_statuses.contains(status));
                 assert_eq!(
                     serde_json::from_value::<ServerEvent>(event.clone()).is_ok(),
-                    !unknown_state,
+                    !(unknown_state || unknown_status),
                     "{location}: Rust deserialization"
                 );
             }

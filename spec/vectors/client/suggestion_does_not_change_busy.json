@@ -1,0 +1,30 @@
+{
+  "name": "suggestion_does_not_change_busy",
+  "description": "A suggestion request is not a chat turn (spec §5): sending it, and the proposal and result it produces, leave busy as it was. The request has its own pending signal, suggesting.",
+  "spec": ["5", "6.3"],
+  "steps": [
+    { "client": { "request_suggestion": "note.title.suggest" } },
+    { "assert_sent": { "type": "request_suggestion", "request_id": { "$bind": "RQ1" } } },
+    { "assert": { "busy": "idle", "suggesting": true } },
+    { "server": { "type": "suggestion_result", "request_id": { "$ref": "RQ1" },
+                  "suggestion_id": "note.title.suggest", "status": "none",
+                  "proposal_ids": [] } },
+    { "assert": { "busy": "idle", "suggesting": false } },
+    { "client": { "send_message": "hello" } },
+    { "assert": { "busy": "thinking" } },
+    { "client": { "request_suggestion": "note.review.suggest" } },
+    { "assert_sent": { "type": "request_suggestion", "request_id": { "$bind": "RQ2" } } },
+    { "assert": { "busy": "thinking", "suggesting": true } },
+    { "server": { "type": "action_proposal", "proposal_id": "prop-1",
+                  "action_id": "note.archive", "params": { "noteId": "n_7" },
+                  "block_type": "confirm", "slots": { "title": "Archive note" },
+                  "preview": { "affected_count": 1 }, "context_seq": 0,
+                  "request_id": { "$ref": "RQ2" } } },
+    { "server": { "type": "suggestion_result", "request_id": { "$ref": "RQ2" },
+                  "suggestion_id": "note.review.suggest", "status": "suggested",
+                  "proposal_ids": [ "prop-1" ] } },
+    { "assert": { "busy": "thinking", "suggesting": false } },
+    { "server": { "type": "chat_message", "msg_id": "m-1", "text": "Hello.", "done": true } },
+    { "assert": { "busy": "idle" } }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "suggestion_result_unknown_request_ignored",
+  "description": "A suggestion_result whose request_id the session did not send is ignored: it changes no suggestion and the session's own request stays pending.",
+  "spec": ["6.3"],
+  "steps": [
+    { "client": { "request_suggestion": "note.title.suggest" } },
+    { "assert_sent": { "type": "request_suggestion", "request_id": { "$bind": "RQ" } } },
+    { "server": { "type": "suggestion_result", "request_id": "rq-not-sent",
+                  "suggestion_id": "note.title.suggest", "status": "suggested",
+                  "value": "Weekly review", "proposal_ids": [] } },
+    { "assert": { "suggesting": true,
+                  "suggestions": [ { "request_id": { "$ref": "RQ" },
+                                     "status": "pending",
+                                     "value": { "$absent": true } } ] } }
+  ]
+}

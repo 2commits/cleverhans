@@ -132,7 +132,8 @@ function pillStatus(snapshot: SessionSnapshot): PillStatus | null {
   if (snapshot.busy === "thinking") {
     return { kind: "thinking", text: "Thinking" };
   }
-  const pending = snapshot.pending.length;
+  // Suggestion proposals are reviewed at their suggestion point, not here.
+  const pending = snapshot.pending.filter((view) => view.requestId === null).length;
   if (pending > 0) {
     return {
       kind: "pending",

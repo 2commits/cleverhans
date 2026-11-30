@@ -185,13 +185,30 @@ named fixture. `requests` is an ordered list:
 
 Drive a client session implementation over an in-memory transport. `steps`:
 
-- `{"client": {"send_message" | "update_context" | "confirm" | "reject": ...}}`
-- `{"server": <ServerEvent>}` — emitted through the transport.
+- `{"client": {"send_message" | "update_context" | "confirm" | "reject"
+  | "request_suggestion": ...}}` — `request_suggestion` takes a suggestion
+  point ID; the session generates the `request_id` itself.
+- `{"server": <ServerEvent>}` — emitted through the transport. It may hold
+  `{"$ref": "NAME"}`, substituted with the bound value before emitting, so
+  a server event can echo an ID the client generated (bind the
+  `request_id` of the sent `request_suggestion` with `assert_sent`).
 - `{"assert": {...}}` — subset match against the session's visible state:
-  `busy`, `pending_count`, `transcript` (`role`/`text`), `proposals`
-  (`state`/`working`/`reason`/`result`), `last_error`.
+  - `busy`, `pending_count`, `transcript` (`role`/`text`), `last_error`;
+  - `proposals`: `proposal_id`, `state`, `working`, `reason`, `result`,
+    `request_id` (null for a chat proposal) and `turn` (the index in
+    `transcript` of the user turn the proposal is anchored to, or null);
+  - `suggestions`: one entry per suggestion request the session tracks, in
+    request order: `request_id`, `suggestion_id`, `status` (`pending`,
+    `suggested`, `none` or `failed`; an unknown wire status reads `none`),
+    `value` and `note` (absent when the result had none), `proposal_ids`
+    (the proposals that arrived with the `request_id`, in arrival order);
+  - `suggesting`: true while any suggestion request is `pending`. It is the
+    suggestions' own signal; `busy` belongs to the chat.
 - `{"assert_sent": {...}}` / `{"assert_sent_first": {...}}` — subset match
   against the last / first client event the session put on the wire.
+
+A runner turns off client-side timeouts (such as a guard that ends a
+pending suggestion), so that only scripted events change state.
 
 ## Matching semantics (normative for runners)
 
