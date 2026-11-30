@@ -73,17 +73,17 @@ pub mod prelude {
     pub use cleverhans_core::agent::{Agent, AgentConfig, Session};
     pub use cleverhans_core::async_trait;
     pub use cleverhans_core::envelope::{
-        ActionProposal, ClientEvent, Context, DryRunPreview, ServerEvent,
+        ActionProposal, ClientEvent, Context, DryRunPreview, ServerEvent, SuggestionStatus,
     };
     pub use cleverhans_core::error::{HandlerError, LlmError, RegistryError, ValidationFailure};
     pub use cleverhans_core::registry::{
         ActionBinding, ActionDef, BlockDef, ParamSource, ParamSpec, Registry, RegistryBuilder,
-        SlotSpec, ValueType,
+        SlotSpec, SuggestionDef, ValueType, ViewDef,
     };
     pub use cleverhans_core::schema::{MappedContextResolver, RegistrySchema};
     pub use cleverhans_core::seams::{
         ActionHandler, AllowAll, AuthzDecision, AuthzResolver, ContextParamResolver, DryRunHandler,
-        LlmProvider, SlotBuilder, static_slots, typed_dry_run, typed_handler,
+        LlmProvider, SlotBuilder, ViewReader, static_slots, typed_dry_run, typed_handler,
     };
     pub use cleverhans_core::slots;
 

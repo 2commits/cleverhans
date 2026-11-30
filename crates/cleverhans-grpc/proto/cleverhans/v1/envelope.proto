@@ -24,6 +24,8 @@ message Context {
   optional string selected_record_id = 3;
   optional string view_type = 4;
   google.protobuf.Struct extensions = 5;
+  // IDs of the registered views a chat turn reads, in order (spec §4.4).
+  repeated string views = 6;
 }
 
 // App frontend -> agent (spec §6.2).
@@ -34,6 +36,7 @@ message ClientEvent {
     UserMessage user_message = 3;
     ConfirmAction confirm_action = 4;
     RejectAction reject_action = 5;
+    RequestSuggestion request_suggestion = 6;
   }
 }
 
@@ -62,6 +65,13 @@ message RejectAction {
   optional string reason = 2;
 }
 
+// Asks for a suggestion at a registered suggestion point (spec §4.5). The
+// agent answers with exactly one SuggestionResult carrying `request_id`.
+message RequestSuggestion {
+  string suggestion_id = 1;
+  string request_id = 2;
+}
+
 // Agent -> app frontend (spec §6.3).
 message ServerEvent {
   oneof event {
@@ -69,6 +79,7 @@ message ServerEvent {
     ActionProposal action_proposal = 2;
     ProposalStateChanged proposal_state_changed = 3;
     Error error = 4;
+    SuggestionResult suggestion_result = 5;
   }
 }
 
@@ -96,6 +107,8 @@ message ActionProposal {
   optional DryRunPreview preview = 6;
   uint64 context_seq = 7;
   optional string turn_msg_id = 8;
+  // The RequestSuggestion that produced it (spec §6.3); unset for a chat turn.
+  optional string request_id = 9;
 }
 
 // Lifecycle transition after emission (spec §7). `state` is one of the spec
@@ -112,4 +125,18 @@ message Error {
   string code = 1;
   string message = 2;
   bool recoverable = 3;
+}
+
+// Closes a RequestSuggestion (spec §6.3): exactly one per request, always
+// its last message. `status` is "suggested", "none" or "failed"; a string,
+// not an enum, for the reason `ProposalStateChanged.state` is one, and a
+// frontend treats a status it does not know as "none".
+message SuggestionResult {
+  string request_id = 1;
+  string suggestion_id = 2;
+  string status = 3;
+  // The validated value; only with "suggested" at a value point.
+  optional google.protobuf.Value value = 4;
+  repeated string proposal_ids = 5;
+  optional string note = 6;
 }

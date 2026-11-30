@@ -168,21 +168,13 @@ impl<'a, P> Validator<'a, P> {
         let mut params = JsonMap::new();
         for spec in &def.params {
             match spec.source {
-                ParamSource::Context => match self.context_params.resolve(&def.id, spec, context) {
-                    Some(value) => {
-                        spec.ty.check(&value).map_err(|reason| {
-                            ValidationFailure::InvalidParam {
-                                param: spec.name.clone(),
-                                reason,
-                            }
-                        })?;
+                ParamSource::Context => {
+                    if let Some(value) =
+                        fill_context_param(self.context_params, &def.id, spec, context)?
+                    {
                         params.insert(spec.name.clone(), value);
                     }
-                    None if spec.required => {
-                        return Err(ValidationFailure::UnresolvedContextParam(spec.name.clone()));
-                    }
-                    None => {}
-                },
+                }
                 ParamSource::Utterance => match candidate.utterance_params.get(&spec.name) {
                     Some(value) => {
                         spec.ty
@@ -210,6 +202,37 @@ impl<'a, P> Validator<'a, P> {
             return Err(ValidationFailure::UnknownParam(unknown.clone()));
         }
         Ok(params)
+    }
+}
+
+/// Fills one context-sourced param from the context snapshot (spec §4.1)
+/// and type-checks it: `Ok(None)` for an optional param the context cannot
+/// supply. Shared by actions and views (spec §4.4), so both get the same
+/// fill and the same check.
+///
+/// # Errors
+///
+/// [`ValidationFailure::UnresolvedContextParam`] for a required param the
+/// context cannot supply; [`ValidationFailure::InvalidParam`] for a value
+/// of the wrong type.
+pub(crate) fn fill_context_param(
+    resolver: &dyn ContextParamResolver,
+    id: &str,
+    spec: &crate::registry::ParamSpec,
+    context: &Context,
+) -> Result<Option<serde_json::Value>, ValidationFailure> {
+    match resolver.resolve(id, spec, context) {
+        Some(value) => {
+            spec.ty
+                .check(&value)
+                .map_err(|reason| ValidationFailure::InvalidParam {
+                    param: spec.name.clone(),
+                    reason,
+                })?;
+            Ok(Some(value))
+        }
+        None if spec.required => Err(ValidationFailure::UnresolvedContextParam(spec.name.clone())),
+        None => Ok(None),
     }
 }
 
@@ -547,6 +570,8 @@ mod tests {
                     authz_key: "record.remove".to_owned(),
                     display: None,
                 }],
+                views: Vec::new(),
+                suggestions: Vec::new(),
                 context_params: Default::default(),
             };
             crate::registry::RegistryBuilder::from_schema(schema)

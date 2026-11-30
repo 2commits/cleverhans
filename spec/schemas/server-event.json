@@ -8,7 +8,8 @@
     { "$ref": "#/$defs/ChatMessage" },
     { "$ref": "#/$defs/ActionProposal" },
     { "$ref": "#/$defs/ProposalStateChanged" },
-    { "$ref": "#/$defs/Error" }
+    { "$ref": "#/$defs/Error" },
+    { "$ref": "#/$defs/SuggestionResult" }
   ],
   "$defs": {
     "ChatMessage": {
@@ -80,6 +81,10 @@
         "turn_msg_id": {
           "type": ["string", "null"],
           "description": "Correlates to the chat turn that produced it. Absent and null both mean no correlation."
+        },
+        "request_id": {
+          "type": ["string", "null"],
+          "description": "The `request_id` of the `RequestSuggestion` that produced this proposal (SPEC.md §6.3, §6.4), so a frontend can render it at the suggestion point instead of in the chat. Absent and null both mean a chat turn produced it; the reference agent omits it then."
         }
       }
     },
@@ -114,6 +119,39 @@
         "code": { "type": "string", "description": "Machine-readable code." },
         "message": { "type": "string", "description": "Human-readable message." },
         "recoverable": { "type": "boolean", "description": "Whether the session can continue. After an error with `recoverable: false` the session is over: the agent processes no further client message and the binding closes the stream (SPEC.md §6.3)." }
+      }
+    },
+    "SuggestionResult": {
+      "title": "SuggestionResult",
+      "description": "Closes a `RequestSuggestion` (SPEC.md §6.3, suggestion contract): the agent answers every request with exactly one `SuggestionResult`, the last message the request produces. A problem with the request is reported here, never as an `Error`.",
+      "type": "object",
+      "required": ["type", "request_id", "suggestion_id", "status", "proposal_ids"],
+      "properties": {
+        "type": { "const": "suggestion_result", "description": "Message discriminator." },
+        "request_id": {
+          "type": "string",
+          "description": "The `request_id` of the `RequestSuggestion` this result closes."
+        },
+        "suggestion_id": {
+          "type": "string",
+          "description": "The `suggestion_id` of that request, echoed."
+        },
+        "status": {
+          "type": "string",
+          "description": "The outcome. `suggested`: the request produced something; at a value point `value` holds the validated value, at an action point at least one `ActionProposal` was emitted before this message and `proposal_ids` lists them. `none`: the model had nothing to suggest, or what it suggested did not pass validation; `note` may carry the model's own words. `failed`: the request could not be served, because `suggestion_id` is not a registered suggestion point or the model could not be reached; `note` says why. A plain string, not an enum, on purpose (SPEC.md §6.3, §11): a frontend MUST treat a status it does not know as `none`."
+        },
+        "value": {
+          "description": "The suggested value: any JSON value, validated against the suggestion point's value type before it is sent (SPEC.md §4.5). Present only with `suggested` at a value point; the reference agent omits it otherwise. Absent and null both mean no value: `null` is never a suggested value. The agent never applies it: the user takes, edits or discards it."
+        },
+        "proposal_ids": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The `proposal_id`s of the `ActionProposal` messages this request produced, in the order they were emitted. Empty at a value point, and when nothing was proposed."
+        },
+        "note": {
+          "type": ["string", "null"],
+          "description": "Optional human-readable explanation: the model's own words with `none`, the reason with `failed`. Absent and null both mean no note."
+        }
       }
     },
     "DryRunPreview": {

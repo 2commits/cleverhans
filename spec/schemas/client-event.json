@@ -9,7 +9,8 @@
     { "$ref": "#/$defs/ContextUpdate" },
     { "$ref": "#/$defs/UserMessage" },
     { "$ref": "#/$defs/ConfirmAction" },
-    { "$ref": "#/$defs/RejectAction" }
+    { "$ref": "#/$defs/RejectAction" },
+    { "$ref": "#/$defs/RequestSuggestion" }
   ],
   "$defs": {
     "Init": {
@@ -83,6 +84,23 @@
         }
       }
     },
+    "RequestSuggestion": {
+      "title": "RequestSuggestion",
+      "description": "Asks for a suggestion at a registered suggestion point (SPEC.md §4.5, §6.2), without a user utterance. The agent answers with exactly one `SuggestionResult` carrying the same `request_id` and `suggestion_id`, as the last message the request produces (SPEC.md §6.3).",
+      "type": "object",
+      "required": ["type", "suggestion_id", "request_id"],
+      "properties": {
+        "type": { "const": "request_suggestion", "description": "Message discriminator." },
+        "suggestion_id": {
+          "type": "string",
+          "description": "The ID of a registered suggestion point (SPEC.md §4.5). An ID that is not registered is answered with a `SuggestionResult` whose `status` is `failed`."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Client-generated, unique within the session. The agent echoes it on the `SuggestionResult` and on every `ActionProposal` the request produces."
+        }
+      }
+    },
     "Context": {
       "title": "Context",
       "description": "A context snapshot, app → agent (SPEC.md §6.2): the reference shape of the app seam of SPEC.md §9.5. Context flows one way and is the only channel through which context-sourced params are filled. Unknown fields are ignored; app-defined additions belong in `extensions`.",
@@ -105,6 +123,11 @@
         "extensions": {
           "type": "object",
           "description": "App-defined additions. Absent means an empty map."
+        },
+        "views": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "IDs of the registered views (SPEC.md §4.4) a `UserMessage` turn reads, in order: what the user is looking at. Naming a view grants nothing: an ID that is not a registered view is not read, and a registered one is read under the checks of SPEC.md §4.4. Absent means an empty list."
         }
       }
     }

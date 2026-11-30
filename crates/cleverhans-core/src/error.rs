@@ -46,6 +46,53 @@ pub enum RegistryError {
     /// source.
     #[error("binding for `{0}` sets both slots and async_slots")]
     ConflictingSlotBuilders(String),
+    /// Two entries share an ID across actions, views and suggestion points,
+    /// which form one namespace (spec §4.4), or two views or two suggestion
+    /// points share one.
+    #[error("id `{0}` is registered twice across actions, views and suggestion points")]
+    DuplicateId(String),
+    /// A schema-declared view was never given a reader via
+    /// [`crate::registry::RegistryBuilder::attach_reader`] (spec §9.9).
+    #[error("view `{0}` from schema has no reader attached")]
+    UnattachedView(String),
+    /// An `attach_reader` call named a view the schema does not declare.
+    #[error("reader for `{0}` matches no schema view")]
+    UnknownReader(String),
+    /// The same view was given a reader more than once.
+    #[error("view `{0}` has two readers")]
+    DuplicateReader(String),
+    /// A view param is not context-sourced: the model never parameterizes a
+    /// read (spec §4.4).
+    #[error("view `{view}` param `{param}` must have source `context`")]
+    ViewParamNotContext {
+        /// The view.
+        view: String,
+        /// The param that is not context-sourced.
+        param: String,
+    },
+    /// A suggestion point sets both or neither of `value` and `actions`
+    /// (spec §4.5).
+    #[error("suggestion point `{0}` must set exactly one of `value` and `actions`")]
+    AmbiguousSuggestion(String),
+    /// An action suggestion point lists no actions (spec §4.5).
+    #[error("suggestion point `{0}` has an empty `actions` list")]
+    EmptySuggestionActions(String),
+    /// A suggestion point names a view that is not registered.
+    #[error("suggestion point `{suggestion}` names unregistered view `{view}`")]
+    UnknownSuggestionView {
+        /// The suggestion point.
+        suggestion: String,
+        /// The unregistered view ID.
+        view: String,
+    },
+    /// A suggestion point names an action that is not registered.
+    #[error("suggestion point `{suggestion}` names unregistered action `{action}`")]
+    UnknownSuggestionAction {
+        /// The suggestion point.
+        suggestion: String,
+        /// The unregistered action ID.
+        action: String,
+    },
 }
 
 /// A propose-time or confirm-time validation failure (spec §7.1).
@@ -57,6 +104,11 @@ pub enum ValidationFailure {
     /// The model referenced an action ID that is not registered.
     #[error("unknown action `{0}`")]
     UnknownAction(String),
+    /// The model called a tool that this turn did not offer: at a
+    /// suggestion point, anything but the point's own actions or value tool
+    /// (spec §4.5).
+    #[error("`{0}` is not offered here")]
+    NotOffered(String),
     /// A parameter value failed its type check.
     #[error("param `{param}`: {reason}")]
     InvalidParam {
@@ -124,6 +176,7 @@ impl ValidationFailure {
         matches!(
             self,
             Self::UnknownAction(_)
+                | Self::NotOffered(_)
                 | Self::InvalidParam { .. }
                 | Self::MissingParam(_)
                 | Self::UnknownParam(_)

@@ -324,3 +324,31 @@ async fn refused_verification_refuses_the_upgrade_with_the_same_status() {
         other => panic!("expected an HTTP refusal, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_registry_that_declares_views_is_refused_at_build() {
+    let host = MockHost::spawn(fixture(), AuthzScript::default(), HostScript::new(), SECRET).await;
+    // SAFETY: test-only env mutation, name unique to this test binary.
+    unsafe { std::env::set_var("E2E_SECRET", SECRET) };
+    let mut document: Value = serde_json::from_str(&registry_json()).expect("registry");
+    document["views"] = json!([{
+        "id": "transaction.summary",
+        "description": "The open transaction",
+        "authz_key": "transaction.read"
+    }]);
+    let schema = load_schema(&document.to_string()).expect("schema");
+    let config = Config::from_toml(&config_toml(&host.base_url())).expect("config");
+    let resolved = config.resolve(&schema).expect("resolve");
+    let llm = cleverhans::llm::build_llm(config.llm.resolve().expect("llm"));
+
+    let Err(error) = build_app(&resolved, &schema, llm) else {
+        panic!("a registry with views must be refused");
+    };
+
+    let message = error.to_string();
+    assert!(
+        message.contains("transaction.summary")
+            && message.contains("not available in the standalone service"),
+        "got {message}"
+    );
+}

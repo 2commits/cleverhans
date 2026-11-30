@@ -13,7 +13,8 @@
 /**
  * One message from the app frontend to the agent, in the JSON encoding of the envelope (SPEC.md §6, §6.2). Each message is a JSON object whose `type` names the variant in snake_case; the variant's fields sit beside `type`. The envelope evolves additively within a major version (SPEC.md §13): receivers ignore fields they do not know, so no message here sets `additionalProperties: false`. Kept in step with `ClientEvent` in crates/cleverhans-core/src/envelope.rs by crates/cleverhans-core/tests/spec_schemas.rs.
  */
-export type ClientEvent = Init | ContextUpdate | UserMessage | ConfirmAction | RejectAction;
+export type ClientEvent =
+  Init | ContextUpdate | UserMessage | ConfirmAction | RejectAction | RequestSuggestion;
 
 /**
  * Opens the session; MUST be the first message on a stream (SPEC.md §6.1).
@@ -60,6 +61,10 @@ export interface Context {
   extensions?: {
     [k: string]: unknown;
   };
+  /**
+   * IDs of the registered views (SPEC.md §4.4) a `UserMessage` turn reads, in order: what the user is looking at. Naming a view grants nothing: an ID that is not a registered view is not read, and a registered one is read under the checks of SPEC.md §4.4. Absent means an empty list.
+   */
+  views?: string[];
 }
 /**
  * Replaces the current context snapshot.
@@ -125,11 +130,29 @@ export interface RejectAction {
    */
   reason?: string | null;
 }
+/**
+ * Asks for a suggestion at a registered suggestion point (SPEC.md §4.5, §6.2), without a user utterance. The agent answers with exactly one `SuggestionResult` carrying the same `request_id` and `suggestion_id`, as the last message the request produces (SPEC.md §6.3).
+ */
+export interface RequestSuggestion {
+  /**
+   * Message discriminator.
+   */
+  type: "request_suggestion";
+  /**
+   * The ID of a registered suggestion point (SPEC.md §4.5). An ID that is not registered is answered with a `SuggestionResult` whose `status` is `failed`.
+   */
+  suggestion_id: string;
+  /**
+   * Client-generated, unique within the session. The agent echoes it on the `SuggestionResult` and on every `ActionProposal` the request produces.
+   */
+  request_id: string;
+}
 
 /**
  * One message from the agent to the app frontend, in the JSON encoding of the envelope (SPEC.md §6, §6.3). Each message is a JSON object whose `type` names the variant in snake_case; the variant's fields sit beside `type`, including the fields of the proposal message. The envelope evolves additively within a major version (SPEC.md §13): receivers ignore fields they do not know, so no message here sets `additionalProperties: false`. Kept in step with `ServerEvent` in crates/cleverhans-core/src/envelope.rs by crates/cleverhans-core/tests/spec_schemas.rs.
  */
-export type ServerEvent = ChatMessage | ActionProposal | ProposalStateChanged | ErrorMessage;
+export type ServerEvent =
+  ChatMessage | ActionProposal | ProposalStateChanged | ErrorMessage | SuggestionResult;
 
 /**
  * Assistant prose. One text segment MAY arrive as any number of `done: false` fragments followed by exactly one `done: true` message with the authoritative full text, all sharing one `msg_id` (SPEC.md §6.3, streaming contract).
@@ -196,6 +219,10 @@ export interface ActionProposal {
    * Correlates to the chat turn that produced it. Absent and null both mean no correlation.
    */
   turn_msg_id?: string | null;
+  /**
+   * The `request_id` of the `RequestSuggestion` that produced this proposal (SPEC.md §6.3, §6.4), so a frontend can render it at the suggestion point instead of in the chat. Absent and null both mean a chat turn produced it; the reference agent omits it then.
+   */
+  request_id?: string | null;
 }
 /**
  * Permission-correct preview of what a mutating action would do (SPEC.md §6.4), computed side-effect-free under the principal's own data-access rules. Every field has a default, so `{}` is a valid empty preview.
@@ -265,4 +292,37 @@ export interface ErrorMessage {
    * Whether the session can continue. After an error with `recoverable: false` the session is over: the agent processes no further client message and the binding closes the stream (SPEC.md §6.3).
    */
   recoverable: boolean;
+}
+/**
+ * Closes a `RequestSuggestion` (SPEC.md §6.3, suggestion contract): the agent answers every request with exactly one `SuggestionResult`, the last message the request produces. A problem with the request is reported here, never as an `Error`.
+ */
+export interface SuggestionResult {
+  /**
+   * Message discriminator.
+   */
+  type: "suggestion_result";
+  /**
+   * The `request_id` of the `RequestSuggestion` this result closes.
+   */
+  request_id: string;
+  /**
+   * The `suggestion_id` of that request, echoed.
+   */
+  suggestion_id: string;
+  /**
+   * The outcome. `suggested`: the request produced something; at a value point `value` holds the validated value, at an action point at least one `ActionProposal` was emitted before this message and `proposal_ids` lists them. `none`: the model had nothing to suggest, or what it suggested did not pass validation; `note` may carry the model's own words. `failed`: the request could not be served, because `suggestion_id` is not a registered suggestion point or the model could not be reached; `note` says why. A plain string, not an enum, on purpose (SPEC.md §6.3, §11): a frontend MUST treat a status it does not know as `none`.
+   */
+  status: string;
+  /**
+   * The suggested value: any JSON value, validated against the suggestion point's value type before it is sent (SPEC.md §4.5). Present only with `suggested` at a value point; the reference agent omits it otherwise. Absent and null both mean no value: `null` is never a suggested value. The agent never applies it: the user takes, edits or discards it.
+   */
+  value?: unknown;
+  /**
+   * The `proposal_id`s of the `ActionProposal` messages this request produced, in the order they were emitted. Empty at a value point, and when nothing was proposed.
+   */
+  proposal_ids: string[];
+  /**
+   * Optional human-readable explanation: the model's own words with `none`, the reason with `failed`. Absent and null both mean no note.
+   */
+  note?: string | null;
 }

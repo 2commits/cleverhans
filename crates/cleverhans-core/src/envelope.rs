@@ -4,6 +4,8 @@
 //! plain string and `params`/`slots` are generic JSON maps, which is what
 //! lets the envelope stay stable while the registry evolves freely.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::JsonMap;
@@ -27,6 +29,12 @@ pub struct Context {
     /// App-defined additions.
     #[serde(default)]
     pub extensions: JsonMap,
+    /// IDs of the registered views (spec §4.4) a `UserMessage` turn reads,
+    /// in order. Naming a view grants nothing: an ID that is not a
+    /// registered view is not read, and a registered one is read under the
+    /// checks of spec §4.4.
+    #[serde(default)]
+    pub views: Vec<String>,
 }
 
 /// Messages from the app frontend to the agent (spec §6.2).
@@ -71,18 +79,30 @@ pub enum ClientEvent {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Asks for a suggestion at a registered suggestion point (spec §4.5),
+    /// without a user utterance. Answered with exactly one
+    /// [`ServerEvent::SuggestionResult`], the last message the request
+    /// produces.
+    RequestSuggestion {
+        /// The registered suggestion point.
+        suggestion_id: String,
+        /// Client-generated, unique within the session; echoed on the result
+        /// and on every proposal the request produces.
+        request_id: String,
+    },
 }
 
 impl ClientEvent {
     /// Every wire tag this version of the envelope knows, one per variant.
     /// A receiver ignores a message whose `type` is not among them
     /// (spec §13).
-    pub const KINDS: [&'static str; 5] = [
+    pub const KINDS: [&'static str; 6] = [
         "init",
         "context_update",
         "user_message",
         "confirm_action",
         "reject_action",
+        "request_suggestion",
     ];
 
     /// The wire tag of this event, for logging and metrics.
@@ -94,6 +114,7 @@ impl ClientEvent {
             Self::UserMessage { .. } => "user_message",
             Self::ConfirmAction { .. } => "confirm_action",
             Self::RejectAction { .. } => "reject_action",
+            Self::RequestSuggestion { .. } => "request_suggestion",
         }
     }
 }
@@ -136,6 +157,37 @@ pub struct ActionProposal {
     /// Correlates to the chat turn that produced it.
     #[serde(default)]
     pub turn_msg_id: Option<String>,
+    /// The `RequestSuggestion` that produced it (spec §6.3); `None` for a
+    /// chat turn, and then omitted from the JSON encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// How a suggestion request ended (spec §6.3, suggestion contract). A plain
+/// string on the wire; a frontend treats a status it does not know as
+/// `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionStatus {
+    /// The request produced something: a validated value at a value point,
+    /// or at least one emitted proposal at an action point.
+    Suggested,
+    /// The model had nothing to suggest, or what it suggested did not pass
+    /// validation.
+    None,
+    /// The request could not be served: an unregistered suggestion point,
+    /// or the model could not be reached.
+    Failed,
+}
+
+impl fmt::Display for SuggestionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Suggested => "suggested",
+            Self::None => "none",
+            Self::Failed => "failed",
+        })
+    }
 }
 
 /// Messages from the agent to the app frontend (spec §6.3).
@@ -177,6 +229,28 @@ pub enum ServerEvent {
         /// no further client message and closes the stream.
         recoverable: bool,
     },
+    /// Closes a `RequestSuggestion` (spec §6.3): exactly one per request,
+    /// always its last message. A problem with the request is reported
+    /// here, never as an `Error`.
+    SuggestionResult {
+        /// The request this result closes.
+        request_id: String,
+        /// The request's suggestion point, echoed.
+        suggestion_id: String,
+        /// How the request ended.
+        status: SuggestionStatus,
+        /// The validated value; only with `suggested` at a value point, and
+        /// omitted from the JSON encoding otherwise. The agent never applies
+        /// it (spec §12, invariant 18).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<serde_json::Value>,
+        /// The proposals this request emitted, in order; empty at a value
+        /// point.
+        proposal_ids: Vec<String>,
+        /// The model's own words with `none`, the reason with `failed`.
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 impl ServerEvent {
@@ -188,6 +262,7 @@ impl ServerEvent {
             Self::ActionProposal(_) => "action_proposal",
             Self::ProposalStateChanged { .. } => "proposal_state_changed",
             Self::Error { .. } => "error",
+            Self::SuggestionResult { .. } => "suggestion_result",
         }
     }
 }
@@ -224,6 +299,7 @@ mod tests {
                 preview: None,
                 context_seq: 7,
                 turn_msg_id: None,
+                request_id: None,
             });
 
             let json = serde_json::to_string(&event).expect("serialize");
@@ -255,6 +331,10 @@ mod tests {
                     proposal_id: String::new(),
                     reason: None,
                 },
+                ClientEvent::RequestSuggestion {
+                    suggestion_id: String::new(),
+                    request_id: String::new(),
+                },
             ]
             .iter()
             .map(|event| {
@@ -265,6 +345,58 @@ mod tests {
             .collect();
 
             assert_eq!(tags, ClientEvent::KINDS);
+        }
+
+        #[test]
+        fn a_chat_proposal_omits_request_id_and_a_suggested_one_carries_it() {
+            let proposal = ActionProposal {
+                proposal_id: "prop-1".to_owned(),
+                action_id: "note.create".to_owned(),
+                params: JsonMap::new(),
+                block_type: "confirm".to_owned(),
+                slots: JsonMap::new(),
+                preview: None,
+                context_seq: 0,
+                turn_msg_id: None,
+                request_id: None,
+            };
+
+            let chat = serde_json::to_value(&proposal).expect("serialize");
+            let suggested = serde_json::to_value(ActionProposal {
+                request_id: Some("rq-1".to_owned()),
+                ..proposal
+            })
+            .expect("serialize");
+
+            assert!(chat.get("request_id").is_none(), "{chat}");
+            assert_eq!(suggested["request_id"], "rq-1");
+        }
+
+        #[test]
+        fn a_suggestion_result_omits_an_empty_value_and_writes_status_as_a_string() {
+            let event = ServerEvent::SuggestionResult {
+                request_id: "rq-1".to_owned(),
+                suggestion_id: "note.title.suggest".to_owned(),
+                status: SuggestionStatus::None,
+                value: None,
+                proposal_ids: Vec::new(),
+                note: None,
+            };
+
+            let json = serde_json::to_value(&event).expect("serialize");
+
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "type": "suggestion_result",
+                    "request_id": "rq-1",
+                    "suggestion_id": "note.title.suggest",
+                    "status": "none",
+                    "proposal_ids": [],
+                    "note": null,
+                })
+            );
+            assert_eq!(event.kind(), "suggestion_result");
         }
     }
 }
