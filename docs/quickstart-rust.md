@@ -103,6 +103,53 @@ non-recoverable error ends the session (`init_required`,
 `unsupported_spec_version`), the routers close the socket with code `1008` and
 the error code as the reason.
 
+### Behind a proxy that forwards plain HTTP
+
+Choose the HTTP + NDJSON binding (feature `http`) instead of the WebSocket
+when the browser reaches your backend only through a server-side proxy that
+forwards plain HTTP requests and streams bodies, but cannot carry a
+WebSocket upgrade. Choose it too when every request must carry its own
+credential: a token that is refreshed while the session lives, or
+permissions that must apply as soon as they change. Each client message is
+one `POST`, and the answer streams the server messages back as
+newline-delimited JSON (spec §11).
+
+```rust
+use cleverhans::http::HttpBinding;
+
+let app = Router::new()
+    .merge(
+        HttpBinding::from_extension(agent, |user: &MyUser| user.id.to_string())
+            .router("/api/assistant"),
+    )
+    .layer(my_auth_layer);
+```
+
+The router serves `POST /api/assistant/sessions` and
+`POST /api/assistant/sessions/{session_id}/events`. Your middleware runs on
+every request, so the principal is fresh each time. The closure is the
+owner key: it tells whose session a principal opens. Return a stable
+identity such as the user ID, never a token. A request whose owner key is
+not the session's gets `404`, as an unknown session does; otherwise its
+principal replaces the session's principal before the message is handled.
+`HttpBinding::new(agent, Arc::new(MyExtractor), owner_key)` takes the
+WebSocket binding's `PrincipalExtractor` instead of a middleware, and
+`HttpBinding::new_async` an `AsyncPrincipalExtractor`.
+
+Sessions live in this process's memory: with several backend instances,
+route one session's requests to one instance. They expire after 30 minutes
+without a request (`.idle_timeout(..)`); one user holds at most 5, and a
+sixth removes that user's least recently used one
+(`.max_sessions_per_owner(..)`); at 10 000 in total a new one gets `503`
+(`.max_sessions(..)`); a request body over 64 KiB gets `413`
+(`.body_limit(..)`). The store keeps the principal value, so do not put a
+token in your principal type unless your handlers need it.
+
+The proxy must stream the answer instead of buffering it, or chat text
+arrives all at once at the end of the turn. On the frontend, use
+`createHttpTransport({ baseUrl: "/api/assistant" })`
+([React quickstart](quickstart-react.md)).
+
 Non-axum hosts: `cleverhans-ws-core::run_session` over any socket you own. It
 returns a `SessionExit`; on `SessionExit::Ended(end)` close the socket with
 `end.close_code()` and `end.close_reason()`, and select

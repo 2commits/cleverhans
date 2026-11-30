@@ -136,6 +136,12 @@ let app = Router::new()
     .layer(my_auth_layer);   // full walkthrough in docs/quickstart-rust.md
 ```
 
+Browser behind a proxy that forwards plain HTTP and cannot carry a
+WebSocket? Feature `http` mounts the HTTP + NDJSON binding instead: one
+`POST` per message, the answer streamed back, the caller authenticated on
+every request (`cleverhans::http::HttpBinding`, frontend
+`createHttpTransport`).
+
 **Any other language** — `cargo install cleverhans-serve` (or grab a
 release binary). Run the agent as a standalone service and implement four
 HTTP endpoints (`verify_session`, `authorize`, `dry_run`, `execute`) in Go,

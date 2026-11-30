@@ -129,6 +129,29 @@ and `false` (the default) that it has not. Runners feed every frame, also
 those after the session ended: an ended session answers none of them, which
 the exact `expect` list checks.
 
+Over the HTTP + NDJSON binding (spec §11), each frame is one request:
+
+- While no session is open, a frame goes to `POST {base}/sessions`. A `201`
+  opens the session and answers nothing. A `400` answers with its body, one
+  `Error`. When that error is not recoverable (`init_required`,
+  `unsupported_spec_version`) the session has ended before it opened; when
+  it is (`malformed_event`) no session is open and the next frame goes to
+  `POST {base}/sessions` again.
+- Once the session is open, a frame goes to
+  `POST {base}/sessions/{id}/events`. A `200` answers with its NDJSON lines,
+  in order. A `404` answers nothing: the session has ended.
+- A frame after the end is not sent (there is no session to send it to) and
+  answers nothing.
+- `expect_close` asks the binding: after the last frame, the runner sends a
+  message of a type no binding knows to the events route. `200` with an
+  empty body means the session is open, `404` that it has ended. A session
+  that ended before it opened has ended.
+
+A vector whose first frame is not an `Init` and expects it to be ignored
+cannot map: the binding answers it `400` `init_required`, because a session
+opens only with an `Init`. Such vectors carry `"bindings": {"http": "skip"}`
+(today `unknown_type_before_init_ignored`).
+
 ## Webhook-service vectors (`webhook/service/`)
 
 Test an agent service implementation of the §14 host webhook contract (the
@@ -265,6 +288,7 @@ pending suggestion), so that only scripted events change state.
 | Runner | Fixtures with views | `expect_llm` and script exhaustion | `view_reads` |
 |---|---|---|---|
 | Rust agent and binding layers (`crates/cleverhans-conformance/tests/conformance.rs`) | run | checked | checked |
+| Rust binding layer over HTTP + NDJSON (`crates/cleverhans-http/tests/conformance.rs`) | run | checked | checked |
 | Rust webhook re-run (`tests/webhook_conformance.rs`, agent layer through the §14 seams) | run, views read over `read_view` (§14.10) | checked | checked, from the `read_view` calls the mock host answered |
 | Node (`typescript/cleverhans-node/__test__/conformance.spec.ts`) | run | checked | checked |
 | Python (`python/cleverhans-hitl/tests/test_conformance.py`) | run | checked | checked |
@@ -278,4 +302,5 @@ records every request for `expect_llm` and sees script exhaustion.
 `"bindings": {"grpc": "skip"}` marks vectors a binding adapter cannot run
 faithfully (e.g. raw-frame vectors, or params relying on integers above
 2^53, which the protobuf `Struct` encoding cannot carry losslessly).
-Unlisted bindings run the vector.
+`"http": "skip"` does the same for the HTTP + NDJSON binding (see the
+binding layer above). Unlisted bindings run the vector.

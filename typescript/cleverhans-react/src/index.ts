@@ -51,3 +51,10 @@ export {
   type ClosableTransport,
   type WebSocketTransportOptions,
 } from "./websocket";
+export {
+  HTTP_SESSION_ENDED,
+  HTTP_TRANSPORT_ERROR,
+  createHttpTransport,
+  type FetchLike,
+  type HttpTransportOptions,
+} from "./http";

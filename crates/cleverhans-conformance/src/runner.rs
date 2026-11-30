@@ -1,7 +1,11 @@
 //! Drives one vector against the reference implementation.
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use serde_json::Value;
 
+use cleverhans_core::agent::Agent;
 use cleverhans_core::envelope::ClientEvent;
 use cleverhans_ws_core::FramePump;
 
@@ -74,31 +78,119 @@ async fn run_agent_layer(fixture: &Fixture, vector: &Vector) -> Result<(), Strin
     check_seams(vector, &scripted)
 }
 
+/// The transport a binding-layer vector runs over (`spec/vectors/README.md`,
+/// "Binding layer"). The reference runner drives the frame pump directly; a
+/// binding's own test suite implements this over its transport — the HTTP +
+/// NDJSON binding maps each frame to one request — and runs the same
+/// vectors with [`run_binding_vector`].
+#[async_trait]
+pub trait BindingDriver: Send {
+    /// Delivers one frame, verbatim, and returns the server messages the
+    /// binding answered it with, as JSON text, in order. A frame sent after
+    /// the session ended is answered with none.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure or an answer the binding's rules do not allow.
+    async fn send_frame(&mut self, frame: &str) -> Result<Vec<String>, String>;
+
+    /// Whether the session has ended (spec §6.3) by now.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    async fn session_ended(&mut self) -> Result<bool, String>;
+}
+
+/// [`BindingDriver`] over the frame pump itself.
+struct PumpDriver {
+    agent: Arc<Agent<VectorPrincipal>>,
+    pump: FramePump<VectorPrincipal>,
+}
+
+#[async_trait]
+impl BindingDriver for PumpDriver {
+    async fn send_frame(&mut self, frame: &str) -> Result<Vec<String>, String> {
+        let mut answers = Vec::new();
+        self.pump
+            .handle_frame(&self.agent, frame, &mut |json: String| {
+                answers.push(json);
+                true
+            })
+            .await;
+        Ok(answers)
+    }
+
+    async fn session_ended(&mut self) -> Result<bool, String> {
+        Ok(self.pump.is_closed())
+    }
+}
+
+/// Runs a binding-layer vector over the transport `connect` builds around
+/// the vector's scripted agent; `Err` carries a report naming the failing
+/// check.
+///
+/// # Errors
+///
+/// The vector is not a binding-layer vector, the transport failed, or an
+/// expectation does not hold.
+pub async fn run_binding_vector<D, F>(
+    fixture: &Fixture,
+    vector: &Vector,
+    connect: F,
+) -> Result<(), String>
+where
+    D: BindingDriver,
+    F: FnOnce(Arc<Agent<VectorPrincipal>>) -> D,
+{
+    let result = if vector.layer == Layer::Binding {
+        run_binding_layer_over(fixture, vector, connect).await
+    } else {
+        Err("not a binding-layer vector".to_owned())
+    };
+    result.map_err(|err| format!("vector `{}`: {err}", vector.name))
+}
+
 async fn run_binding_layer(fixture: &Fixture, vector: &Vector) -> Result<(), String> {
-    let scripted = build_agent(fixture, vector);
-    let agent = &scripted.agent;
     // Drive the same per-frame state machine the FFI bindings use;
     // run_session is a thin loop over it (covered by ws-core's own tests).
-    let mut pump = FramePump::new(VectorPrincipal);
+    run_binding_layer_over(fixture, vector, |agent| PumpDriver {
+        agent,
+        pump: FramePump::new(VectorPrincipal),
+    })
+    .await
+}
+
+async fn run_binding_layer_over<D, F>(
+    fixture: &Fixture,
+    vector: &Vector,
+    connect: F,
+) -> Result<(), String>
+where
+    D: BindingDriver,
+    F: FnOnce(Arc<Agent<VectorPrincipal>>) -> D,
+{
+    let scripted = build_agent(fixture, vector);
+    let mut driver = connect(Arc::clone(&scripted.agent));
     let mut raw_events: Vec<String> = Vec::new();
-    for frame in &vector.frames {
+    for (index, frame) in vector.frames.iter().enumerate() {
         let frame = match frame {
             Frame::Json(value) => value.to_string(),
             Frame::Raw(raw) => raw.clone(),
         };
         // Frames after the end are still fed: a closed session must answer
         // none of them (spec §6.3), and the exact `expect` list proves it.
-        pump.handle_frame(agent, &frame, &mut |json: String| {
-            raw_events.push(json);
-            true
-        })
-        .await;
+        let answers = driver
+            .send_frame(&frame)
+            .await
+            .map_err(|err| format!("frame {index}: {err}"))?;
+        raw_events.extend(answers);
     }
-    if vector.expect_close != pump.is_closed() {
+    let closed = driver.session_ended().await?;
+    if vector.expect_close != closed {
         return Err(format!(
-            "expect_close: expected closed = {}, session closed = {}",
+            "expect_close: expected closed = {}, session closed = {closed}",
             vector.expect_close,
-            pump.is_closed()
         ));
     }
     let mut actual = Vec::new();

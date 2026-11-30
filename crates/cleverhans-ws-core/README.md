@@ -12,4 +12,8 @@ types, and ending the session after a non-recoverable error. It returns a
 [`cleverhans-ws`](https://crates.io/crates/cleverhans-ws) is the axum adapter
 over this crate; use this one directly for actix, warp, tungstenite, or any
 other socket you already own. The `FramePump` type serves per-frame hosts
-(FFI bindings use it).
+(FFI bindings use it) and request-shaped ones:
+[`cleverhans-http`](https://crates.io/crates/cleverhans-http) opens a session
+with `handle_opening_frame`, handles each later request body with
+`handle_bytes`, and gives the session each request's principal with
+`replace_principal`.

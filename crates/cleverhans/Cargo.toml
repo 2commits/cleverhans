@@ -11,6 +11,8 @@ repository.workspace = true
 default = []
 # WebSocket + JSON transport binding (axum).
 ws = ["dep:cleverhans-ws"]
+# HTTP + NDJSON transport binding (axum).
+http = ["dep:cleverhans-http"]
 # Anthropic Messages API provider.
 anthropic = ["dep:cleverhans-llm-anthropic"]
 # Local Ollama provider (zero egress).
@@ -26,6 +28,7 @@ test-util = ["cleverhans-core/test-util"]
 cleverhans-core = { workspace = true }
 serde = { workspace = true }
 cleverhans-evals = { workspace = true, optional = true }
+cleverhans-http = { workspace = true, optional = true }
 cleverhans-llm-anthropic = { workspace = true, optional = true }
 cleverhans-llm-ollama = { workspace = true, optional = true }
 cleverhans-llm-openai = { workspace = true, optional = true }

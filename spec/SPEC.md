@@ -1,8 +1,13 @@
 # CleverHans Protocol Specification
 
-**Version:** 0.1.7-draft
+**Version:** 0.1.8-draft
 **Status:** Draft
 **Tracking:** ED-536
+
+*Changes in 0.1.8: the HTTP + NDJSON binding (§11), for a frontend that reaches the agent
+through a server-side proxy that forwards plain HTTP requests, and for an app that
+authenticates every request. Each client message is one request; its answer streams the
+server messages as newline-delimited JSON. Additive; the wire version remains `0.1`.*
 
 *Changes in 0.1.7: the agent can read and suggest. **Views** (§4.4, §9.9) are registered,
 read-only projections of app data that the app computes for the user and the framework
@@ -762,6 +767,72 @@ described formally by the AsyncAPI document [`spec/asyncapi.yaml`](asyncapi.yaml
 selects the WebSocket subprotocol `cleverhans.v0.1` when the client offers it, and it
 closes a session that ended (§6.3) with WebSocket close code `1008` (policy violation)
 and the error's `code` as the close reason.
+
+**The HTTP + NDJSON binding.** Each client message is one HTTP request, and the server
+messages it produces are streamed back in the answer. It serves a frontend that reaches
+the agent only through a server-side proxy that forwards plain HTTP requests and cannot
+carry a WebSocket upgrade, and an app that authenticates every request. The requests of
+one session take the place of the stream. The messages are the JSON encoding of §6,
+unchanged. The routes live under a base path the app chooses, written `{base}` (for
+example `/api/assistant`). Every request body is one JSON message with
+`Content-Type: application/json`.
+
+- **Opening a session.** `POST {base}/sessions`, the body an `Init`. When the agent
+  accepts it, the binding answers `201` with `Content-Type: application/json` and the
+  body `{"session_id": "<id>"}`. When the agent answers the `Init` with an `Error` (for
+  example `unsupported_spec_version`), the binding answers `400` with that `Error` as the
+  body and keeps no session. A body that is a message of another type, also of a type
+  the binding does not know, is answered `400` with an `Error` whose `code` is
+  `init_required`: there is no session yet in which to ignore it. A body that is not a
+  message (not JSON, or a missing or mistyped field) is answered `400` with an `Error`
+  whose `code` is `malformed_event`, and opens nothing. The error codes are those of the
+  WebSocket binding. The reference agent answers an accepted `Init` with no message.
+- **Session ID.** The binding generates it from at least 128 random bits of a
+  cryptographically secure source, writes it with URL-safe characters only, and MUST NOT
+  derive it from the principal. It is not a credential: every request authenticates.
+- **Sending a message.** `POST {base}/sessions/{session_id}/events`, the body exactly
+  one client message. The binding answers `200` with
+  `Content-Type: application/x-ndjson`: every server message the agent emits for that
+  client message, in order, one JSON object per line, each line ended by `\n`, written
+  as it is produced. The answer ends when the agent has finished handling the message. A
+  message of a type the binding does not know is ignored (§13): `200` with an empty body.
+  A malformed message is answered with an `Error` whose `code` is `malformed_event` and
+  whose `recoverable` is `true`, and the session continues. An `Init` on an open session
+  is handled as on the WebSocket binding.
+- **Authentication on every request.** The binding MUST authenticate every request on
+  both routes and MUST NOT rely on the credentials of an earlier request. A session
+  belongs to the principal that opened it. The app tells the binding how to recognize
+  the same principal across requests: a stable identity such as a user ID, not a token,
+  which changes when it is refreshed. A request of another principal is answered as if
+  the session did not exist. Otherwise the binding gives the agent the principal of this
+  request before the message is handled, so a refreshed credential or a changed
+  permission applies to that message. The session stays bound to one principal (§6.1);
+  only the value is fresh. A request refused before its message is read (authentication,
+  media type, body size) gets an HTTP status and no envelope message.
+- **A session that does not exist for the caller.** A session ID that is unknown, has
+  expired, has ended or belongs to another principal is answered `404`, with nothing
+  that tells these cases apart. A client treats `404` as the end of the session.
+- **Order.** The binding handles the messages of one session one at a time, in the order
+  their requests reach it. A request that arrives while the session handles an earlier
+  message waits for it; it is not refused. Requests in flight at the same time have no
+  order the client can rely on, so a client SHOULD send the next message of a session
+  only after the answer to the previous one has ended. The reference React transport
+  (`createHttpTransport`) does.
+- **The end of a session.** After the agent sends an `Error` with `recoverable: false`
+  (§6.3), the binding removes the session: the answer that carries the error ends, and
+  every later request for the session is answered `404`.
+- **Lifetime.** A binding MAY remove a session that has not been used for some time, and
+  MAY limit the sessions of one principal and in total; a request for a removed session
+  is answered `404`. The reference binding keeps sessions in memory, removes a session
+  after 30 minutes without a request, removes a principal's least recently used session
+  when that principal opens one more than five, and answers `503` to a new session when
+  it holds its total limit.
+- **No subprotocol and no close codes.** `404` and the `Error` messages carry what the
+  WebSocket binding's subprotocol and close frame carry.
+
+The agent sends messages only in answer to a client message, so the answers are the
+only channel from the agent to the client that this binding needs.
+
 Language-neutral conformance vectors for the behavior this
 spec mandates live in [`spec/vectors/`](vectors/README.md); a conforming
 implementation is expected to pass them. MCP is intentionally **not** the in-app transport — it earns its
