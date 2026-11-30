@@ -26,13 +26,17 @@ export {
   type SessionBusyState,
   type SessionError,
   type SessionSnapshot,
+  type SuggestionStatus,
+  type SuggestionView,
 } from "./session";
 export {
   AgentProvider,
   useAgentSession,
   useAgentProposal,
+  useSuggestion,
   type AgentProposalHandle,
   type AgentSessionHandle,
+  type SuggestionHandle,
 } from "./context";
 export {
   BlockRouter,

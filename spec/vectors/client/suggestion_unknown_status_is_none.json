@@ -1,0 +1,16 @@
+{
+  "name": "suggestion_unknown_status_is_none",
+  "description": "A suggestion_result status the client does not know is treated as none (spec §6.3): the request is no longer pending and no value is kept.",
+  "spec": ["6.3", "11"],
+  "steps": [
+    { "client": { "request_suggestion": "note.title.suggest" } },
+    { "assert_sent": { "type": "request_suggestion", "request_id": { "$bind": "RQ" } } },
+    { "server": { "type": "suggestion_result", "request_id": { "$ref": "RQ" },
+                  "suggestion_id": "note.title.suggest", "status": "deferred",
+                  "value": "Weekly review", "proposal_ids": [] } },
+    { "assert": { "suggesting": false,
+                  "suggestions": [ { "request_id": { "$ref": "RQ" },
+                                     "status": "none",
+                                     "value": { "$absent": true } } ] } }
+  ]
+}

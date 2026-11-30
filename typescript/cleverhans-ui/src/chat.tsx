@@ -21,6 +21,7 @@ import {
   type AgentSession,
   type BlockComponents,
   type ChatEntry,
+  type ProposalView,
 } from "@cleverhans/react";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
@@ -111,6 +112,15 @@ function Composer(props: { placeholder: string }): ReactNode {
 }
 
 /**
+ * The proposals the chat owns. A proposal a suggestion request produced
+ * (`requestId` set) belongs at its suggestion point (`SuggestActions`), so
+ * the chat never shows it, not even as an orphan.
+ */
+function chatProposals(proposals: readonly ProposalView[]): ProposalView[] {
+  return proposals.filter((view) => view.requestId === null);
+}
+
+/**
  * Every proposal a turn produced, rendered through its full lifecycle —
  * pending cards, the working indicator, and terminal receipts all stay
  * inline with the turn, forming the audit trail.
@@ -120,7 +130,9 @@ function TurnProposals(props: {
   components: BlockComponents;
 }): ReactNode {
   const { snapshot } = useAgentSession();
-  const views = snapshot.proposals.filter((view) => view.turnId === props.turnId);
+  const views = chatProposals(snapshot.proposals).filter(
+    (view) => view.turnId === props.turnId,
+  );
   return (
     <>
       {views.map((view) => (
@@ -146,11 +158,12 @@ function ChatInner(props: {
   const [filter, setFilter] = useState<"all" | "actions">("all");
 
   const exchanges = groupExchanges(snapshot.transcript);
-  const empty = exchanges.length === 0 && snapshot.proposals.length === 0;
-  const orphanProposals = snapshot.proposals.some((view) => view.turnId === null);
-  const actionsOnly = filter === "actions" && snapshot.proposals.length > 0;
+  const proposals = chatProposals(snapshot.proposals);
+  const empty = exchanges.length === 0 && proposals.length === 0;
+  const orphanProposals = proposals.some((view) => view.turnId === null);
+  const actionsOnly = filter === "actions" && proposals.length > 0;
   const turnsWithProposals = new Set(
-    snapshot.proposals.map((view) => view.turnId).filter((id) => id !== null),
+    proposals.map((view) => view.turnId).filter((id) => id !== null),
   );
 
   // Follow the conversation: new turns, deltas, and lifecycle changes keep
@@ -168,7 +181,7 @@ function ChatInner(props: {
 
   return (
     <div className={props.className ?? "ch-chat"} data-cleverhans-chat>
-      {snapshot.proposals.length > 0 && (
+      {proposals.length > 0 && (
         <div className="ch-filter">
           <button
             type="button"
@@ -184,7 +197,7 @@ function ChatInner(props: {
             aria-pressed={actionsOnly}
             onClick={() => setFilter("actions")}
           >
-            Actions ({snapshot.proposals.length})
+            Actions ({proposals.length})
           </button>
         </div>
       )}

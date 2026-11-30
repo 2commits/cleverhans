@@ -28,7 +28,9 @@
 .ch-chat,
 .ch-chat *,
 .ch-float,
-.ch-float * {
+.ch-float *,
+.ch-suggest,
+.ch-suggest * {
   box-sizing: border-box;
 }
 
@@ -415,6 +417,37 @@
 
 .ch-btn--reject:not(:disabled):hover {
   border-color: var(--ch-fg);
+}
+
+/* ---------- suggestion points ---------- */
+
+/* A "suggest" button in the app's own form, with its note and proposals. */
+.ch-suggest {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  font-family: var(--ch-font);
+  color: var(--ch-fg);
+}
+
+.ch-suggest-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ch-suggest-note {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--ch-muted);
+}
+
+.ch-suggest-proposals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-self: stretch;
 }
 
 /* ---------- floating widget ---------- */

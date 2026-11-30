@@ -159,6 +159,26 @@ describe("FloatingChat", () => {
     expect(fab.textContent).toContain("1 action to review");
   });
 
+  it("the closed pill does not count proposals of a suggestion request", () => {
+    const { transport } = mount();
+
+    act(() => {
+      transport.emit({
+        type: "action_proposal",
+        proposal_id: "prop-1",
+        action_id: "document.rename",
+        params: {},
+        block_type: "confirm",
+        slots: { title: "Rename document" },
+        context_seq: 0,
+        request_id: "s-1",
+      });
+    });
+
+    expect(bubble().getAttribute("data-status")).not.toBe("pending");
+    expect(bubble().textContent).not.toContain("to review");
+  });
+
   it("the pill collapses back to a circle when the answer completes", () => {
     const { transport } = mount();
     act(() => {
