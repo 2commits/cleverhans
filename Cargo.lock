@@ -378,6 +378,7 @@ dependencies = [
  "axum",
  "cleverhans",
  "cleverhans-codegen",
+ "cleverhans-conformance",
  "cleverhans-core",
  "cleverhans-serve",
  "serde",

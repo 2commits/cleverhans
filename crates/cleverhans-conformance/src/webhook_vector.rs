@@ -18,14 +18,16 @@ use cleverhans_core::registry::RegistryBuilder;
 use cleverhans_core::seams::{DryRunHandler, SlotBuilder};
 use cleverhans_webhook::client::{HostClient, HostClientConfig, RetryPolicy, Route, Timeouts};
 use cleverhans_webhook::seams::{
-    WebhookAuthz, WebhookDryRun, WebhookHandler, WebhookSlots, WebhookVerifier,
+    WebhookAuthz, WebhookDryRun, WebhookHandler, WebhookSlots, WebhookVerifier, WebhookViewReader,
 };
 
-use crate::fixture::{ExecutionExpectation, Fixture, ScriptedLlm, Step, Vector};
+use crate::fixture::{
+    ExecutionExpectation, Fixture, LlmExpectation, ReadExpectation, ScriptedLlm, Step, Vector,
+};
 use crate::matcher::{Bindings, match_events, match_value, substitute};
 use crate::mock_host::{
     AUTHORIZE_PATH, BUILD_SLOTS_PATH, DRY_RUN_PATH, EXECUTE_PATH, HostScript, MockHost,
-    VERIFY_SESSION_PATH, default_principal,
+    READ_VIEW_PATH, VERIFY_SESSION_PATH, default_principal,
 };
 
 /// Service deployment knobs a vector may pin.
@@ -97,6 +99,10 @@ pub struct ServiceVector {
     /// The exact ordered webhook deliveries the host must have received.
     #[serde(default)]
     pub expect_deliveries: Vec<Value>,
+    /// What the model was shown, one entry per model invocation — the same
+    /// assertion as the agent layer's `expect_llm`.
+    #[serde(default)]
+    pub expect_llm: Option<Vec<LlmExpectation>>,
 }
 
 fn short_timeouts() -> Timeouts {
@@ -108,6 +114,7 @@ fn short_timeouts() -> Timeouts {
         dry_run: Duration::from_millis(500),
         execute: Duration::from_millis(500),
         build_slots: Duration::from_millis(500),
+        read_view: Duration::from_millis(500),
     }
 }
 
@@ -116,8 +123,8 @@ fn short_timeouts() -> Timeouts {
 ///
 /// # Panics
 ///
-/// On fixture-authoring errors — loud failure is the point — and on a
-/// fixture that declares views: the §14 contract has no view reader yet.
+/// On fixture-authoring errors (an action or view without a script entry,
+/// an invalid registry) — loud failure is the point.
 #[must_use]
 pub fn build_webhook_agent(
     fixture: &Fixture,
@@ -127,11 +134,6 @@ pub fn build_webhook_agent(
     signing_key: Option<&str>,
     build_slots: bool,
 ) -> (Arc<Agent<Value>>, Arc<HostClient>, Arc<ScriptedLlm>) {
-    assert!(
-        !fixture.declares_views(),
-        "fixture `{}` declares views; the webhook seams have no view reader",
-        fixture.name
-    );
     let client = Arc::new(
         HostClient::new(HostClientConfig {
             base_url: host.base_url(),
@@ -148,6 +150,24 @@ pub fn build_webhook_agent(
         .expect("mock host client config"),
     );
     let mut builder = RegistryBuilder::from_schema(fixture.registry.clone());
+    // §14.10: every view is read over the mock host's read_view endpoint,
+    // which answers from the fixture's `views` scripts.
+    for def in &fixture.registry.views {
+        assert!(
+            fixture.views.contains_key(&def.id),
+            "fixture `{}` has no view script for `{}`",
+            fixture.name,
+            def.id
+        );
+        builder = builder.attach_reader(
+            def.id.clone(),
+            WebhookViewReader::new(
+                Arc::clone(&client),
+                def.id.clone(),
+                Route::from_str(&format!("POST {READ_VIEW_PATH}")).expect("route"),
+            ),
+        );
+    }
     for def in &fixture.registry.actions {
         let script = fixture
             .scripts
@@ -211,8 +231,8 @@ pub fn build_webhook_agent(
 
 /// Reruns an agent-layer vector with every seam replaced by its webhook
 /// implementation against a [`MockHost`] serving the same scripts — the
-/// behavior-preservation proof for the §14 binding. The caller skips
-/// vectors whose fixture declares views ([`Fixture::declares_views`]).
+/// behavior-preservation proof for the §14 binding, view reads included
+/// (§14.10).
 ///
 /// # Errors
 ///
@@ -258,6 +278,14 @@ pub async fn run_agent_vector_via_webhooks(
         }
     }
     llm.check(vector.expect_llm.as_deref())?;
+    if let Some(expected) = &vector.view_reads {
+        let actual: Vec<ReadExpectation> = host.reads.lock().expect("read log").clone();
+        if *expected != actual {
+            return Err(format!(
+                "view_reads diverge: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
     if let Some(expected) = &vector.executions {
         let actual: Vec<ExecutionExpectation> =
             host.executions.lock().expect("execution log").clone();
@@ -287,7 +315,7 @@ pub async fn run_service_vector(fixture: &Fixture, vector: &ServiceVector) -> Re
         "127.0.0.1:0",
     )
     .await;
-    let (agent, client, _llm) = build_webhook_agent(
+    let (agent, client, llm) = build_webhook_agent(
         fixture,
         &vector.llm,
         &host,
@@ -388,5 +416,5 @@ pub async fn run_service_vector(fixture: &Fixture, vector: &ServiceVector) -> Re
         match_value(want, got, &mut bindings, &format!("delivery[{index}]"))
             .map_err(|err| format!("delivery {index}: {err}"))?;
     }
-    Ok(())
+    llm.check(vector.expect_llm.as_deref())
 }

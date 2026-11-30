@@ -21,6 +21,8 @@ secret_env = "CLEVERHANS_UPSTREAM_SECRET"   # sent as `Authorization: Bearer <va
 # authorize_ms = 5000
 # dry_run_ms = 10000
 # execute_ms = 30000
+# build_slots_ms = 10000
+# read_view_ms = 10000
 
 [upstream.retry]            # execute only; safe under §12.14 idempotency
 # execute_attempts = 3
@@ -33,8 +35,9 @@ verify = "POST /internal/cleverhans/verify-session"
 forward_headers = ["authorization", "cookie"]
 
 [authz]
-# Called at propose AND confirm time; {"decision":"allow"} unconditionally
-# is a valid trivial implementation (§14.4).
+# Called at propose AND confirm time, and before every view read with the
+# view's ID as action_id; {"decision":"allow"} unconditionally is a valid
+# trivial implementation (§14.4).
 endpoint = "POST /internal/cleverhans/authorize"
 
 [llm]
@@ -60,6 +63,8 @@ provider = "anthropic"      # anthropic | ollama | openai | scripted
 # app_instructions = "You help users manage documents."
 # max_validation_retries = 2
 # describe_context = true
+# max_views_per_turn = 8    # §4.4 bounds on view reads
+# max_view_bytes = 16384    # a view over it is not shown, never truncated
 
 # The wildcard template covers every registry action; {action} is
 # substituted with the action ID. Explicit entries override it.
@@ -77,3 +82,10 @@ dry_run = "POST /internal/cleverhans/{action}/dry-run"
 # (wins over a slots table; failures fail closed — no card renders):
 # [actions."record.archive"]
 # build_slots = "POST /internal/cleverhans/record.archive/slots"
+
+# Views (§14.10): required for every view when the registry declares
+# views, refused otherwise. {view} is substituted with the view ID;
+# explicit entries override the wildcard. Each read runs after an allowing
+# authorize call; any failure means the view is not shown.
+# [views."*"]
+# read = "POST /internal/cleverhans/read_view"

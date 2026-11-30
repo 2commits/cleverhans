@@ -1,0 +1,26 @@
+{
+  "name": "read_view_rejects",
+  "description": "§14.10 (needed only with views): a host that refuses a read answers 200 {\"outcome\": \"rejected\"} — a refusal is a successful delivery, as for dry_run — and requires the service secret on read_view like on every endpoint (§12.11). Hosts without views are still conformant: this vector is optional and SKIPs on 404.",
+  "spec": ["14.10", "12.11"],
+  "layer": "webhook-host",
+  "fixture": "notes-views",
+  "optional": true,
+  "requests": [
+    { "endpoint": "verify_session", "auth": "valid",
+      "body": { "webhook_version": 1, "session_id": "s_hostcheck_10",
+                "headers": { "authorization": "Bearer host-check-user" } },
+      "expect": { "status": 200, "body": { "principal": { "$bind": "PRIN" } } } },
+    { "endpoint": "read_view", "auth": "valid",
+      "body": { "webhook_version": 1, "kind": "read_view", "session_id": "s_hostcheck_10",
+                "view_id": "note.broken",
+                "params": {},
+                "principal": { "$ref": "PRIN" } },
+      "expect": { "status": 200, "body": { "outcome": "rejected" } } },
+    { "endpoint": "read_view", "auth": "none",
+      "body": { "webhook_version": 1, "kind": "read_view", "session_id": "s_hostcheck_10",
+                "view_id": "note.recent",
+                "params": {},
+                "principal": { "user_id": "forged" } },
+      "expect": { "status": { "$in": [401, 403] } } }
+  ]
+}

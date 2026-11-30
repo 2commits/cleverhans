@@ -1,7 +1,8 @@
 //! Webhook-topology conformance:
 //!
 //! 1. every agent-layer vector in `cases/` rerun with the seams replaced by
-//!    their §14 webhook implementations (behavior preservation),
+//!    their §14 webhook implementations (behavior preservation), view
+//!    reads through `read_view` (§14.10) included,
 //! 2. every `webhook/service/` vector against the in-process service,
 //! 3. every `webhook/host/` vector replayed against the known-good
 //!    [`MockHost`] — proving the reference host passes its own checks.
@@ -76,18 +77,6 @@ async fn every_agent_case_passes_through_the_webhook_seams() {
         let fixture = fixtures
             .get(&vector.fixture)
             .unwrap_or_else(|| panic!("unknown fixture `{}`", vector.fixture));
-        // The §14 contract has no view reader yet (`cleverhans serve`
-        // refuses views): say so per vector instead of skipping silently.
-        if fixture.declares_views() {
-            let line = format!(
-                "[SKIP] {file}: fixture `{}` declares views; the webhook seams have no \
-                 view reader",
-                fixture.name
-            );
-            eprintln!("{line}");
-            lines.push(line);
-            continue;
-        }
         ran += 1;
         match run_agent_vector_via_webhooks(fixture, vector).await {
             Ok(()) => lines.push(format!("[PASS] {file}")),

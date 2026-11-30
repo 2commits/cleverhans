@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use cleverhans_webhook::wire::{
     AuthorizeResponse, BuildSlotsRequest, BuildSlotsResponse, Decision, DryRunResponse,
-    ExecuteRequest, ExecuteResponse, SeamKind, SeamRequest, VerifySessionRequest,
-    VerifySessionResponse, WEBHOOK_VERSION,
+    ExecuteRequest, ExecuteResponse, ReadViewRequest, ReadViewResponse, SeamKind, SeamRequest,
+    VerifySessionRequest, VerifySessionResponse, WEBHOOK_VERSION,
 };
 
 fn schema(name: &str) -> Value {
@@ -99,6 +99,25 @@ fn request_bodies_match_the_schema_required_sets() {
         body_keys(&build_slots),
         required_keys(&schema("build_slots.request"))
     );
+
+    let read_view = serde_json::to_value(ReadViewRequest {
+        webhook_version: WEBHOOK_VERSION,
+        kind: SeamKind::ReadView,
+        session_id: "s_1".to_owned(),
+        view_id: "note.open".to_owned(),
+        params: cleverhans_core::JsonMap::new(),
+        principal: json!({}),
+    })
+    .expect("serializes");
+    assert_eq!(
+        body_keys(&read_view),
+        required_keys(&schema("read_view.request"))
+    );
+    assert_eq!(read_view["kind"], json!("read_view"));
+    assert_eq!(
+        schema("read_view.request")["properties"]["kind"]["const"],
+        json!("read_view")
+    );
 }
 
 #[test]
@@ -140,4 +159,21 @@ fn response_bodies_deserialize_from_schema_shaped_documents() {
     let build_slots: BuildSlotsResponse =
         serde_json::from_value(json!({"slots": {"title": "Rename"}})).expect("slots response");
     assert_eq!(build_slots.slots["title"], json!("Rename"));
+
+    let data: ReadViewResponse =
+        serde_json::from_value(json!({"outcome": "data", "data": {"title": "Weekly review"}}))
+            .expect("data");
+    assert!(matches!(
+        data,
+        ReadViewResponse::Data { data } if data == json!({"title": "Weekly review"})
+    ));
+    let rejected: ReadViewResponse =
+        serde_json::from_value(json!({"outcome": "rejected"})).expect("rejected");
+    assert!(matches!(
+        rejected,
+        ReadViewResponse::Rejected { reason: None }
+    ));
+    // The schema requires `data` with outcome `data`; so does the type.
+    assert!(serde_json::from_value::<ReadViewResponse>(json!({"outcome": "data"})).is_err());
+    assert!(serde_json::from_value::<ReadViewResponse>(json!({"data": {}})).is_err());
 }

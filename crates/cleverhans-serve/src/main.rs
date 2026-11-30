@@ -55,6 +55,14 @@ const HOST_VECTORS: &[(&str, &str)] = &[
         "build_slots_returns_slots",
         include_str!("../embedded/build_slots_returns_slots.json"),
     ),
+    (
+        "read_view_returns_data",
+        include_str!("../embedded/read_view_returns_data.json"),
+    ),
+    (
+        "read_view_rejects",
+        include_str!("../embedded/read_view_rejects.json"),
+    ),
 ];
 
 #[derive(Parser)]
@@ -94,7 +102,8 @@ enum Command {
         #[arg(long)]
         signing_key: Option<String>,
     },
-    /// Run the known-good reference host (co-buyer fixture semantics).
+    /// Run the known-good reference host (co-buyer fixture semantics; the
+    /// fixture of the read_view vectors is `notes-views`).
     MockHost {
         /// Listen address.
         #[arg(long, default_value = "127.0.0.1:8790")]
@@ -241,7 +250,8 @@ async fn mock_host(
         addr = %host.addr,
         secret,
         fixture = source.as_str(),
-        "mock host up — endpoints: /cleverhans/{{verify_session,authorize,dry_run,execute}}"
+        "mock host up — endpoints: \
+         /cleverhans/{{verify_session,authorize,dry_run,execute,build_slots,read_view}}"
     );
     tokio::signal::ctrl_c().await?;
     Ok(())

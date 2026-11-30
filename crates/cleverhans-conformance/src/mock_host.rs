@@ -1,5 +1,5 @@
-//! A known-good §14 host: serves the four webhook endpoints from a
-//! fixture's seam scripts (plus optional per-endpoint overrides from a
+//! A known-good §14 host: serves the webhook endpoints from a fixture's
+//! seam and view scripts (plus optional per-endpoint overrides from a
 //! webhook-service vector's `host` block), records every delivery, and
 //! enforces the §14.2 header discipline. Used to rerun the agent-layer
 //! vectors through the webhook seams, to run `webhook/service/` vectors,
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::fixture::{
     AuthzBehavior, AuthzScript, DryRunBehavior, DryRunScript, ExecutionExpectation, ExecutionLog,
-    Fixture, HandlerScript,
+    Fixture, HandlerScript, ReadBehavior, ReadExpectation, ReadLog, ReadScript,
 };
 
 /// Default endpoint paths served by the mock host (§14.1).
@@ -37,6 +37,9 @@ pub const EXECUTE_PATH: &str = "/cleverhans/execute";
 /// See [`VERIFY_SESSION_PATH`]. Served only when the fixture action has a
 /// declarative slot script (§14.9 is optional).
 pub const BUILD_SLOTS_PATH: &str = "/cleverhans/build_slots";
+/// See [`VERIFY_SESSION_PATH`]. Answers from the fixture's `views` scripts;
+/// a view without a script is a `404` (§14.10 is needed only with views).
+pub const READ_VIEW_PATH: &str = "/cleverhans/read_view";
 
 /// The principal the mock host returns when `verify_session` is unscripted.
 #[must_use]
@@ -73,7 +76,7 @@ pub type HostScript = BTreeMap<String, Vec<HostBehavior>>;
 #[derive(Debug, Clone)]
 pub struct Delivery {
     /// §14 endpoint name (`verify_session`, `authorize`, `dry_run`,
-    /// `execute`).
+    /// `execute`, `build_slots`, `read_view`).
     pub endpoint: String,
     /// Request headers, keys lowercased.
     pub headers: BTreeMap<String, String>,
@@ -106,6 +109,7 @@ struct HostState {
     overrides: HostScript,
     deliveries: DeliveryLog,
     executions: ExecutionLog,
+    reads: ReadLog,
     /// Executed idempotency keys → first outcome (idempotent replay, §12.14).
     executed: Mutex<BTreeMap<String, Value>>,
     /// Per-endpoint override cursors.
@@ -114,6 +118,8 @@ struct HostState {
     authz_calls: AtomicUsize,
     /// Per-action dry-run call counts (mirrors `ScriptedDryRun`).
     dry_run_calls: Mutex<BTreeMap<String, usize>>,
+    /// Per-view read call counts (mirrors `ScriptedReader`).
+    read_calls: Mutex<BTreeMap<String, usize>>,
 }
 
 /// A running mock host.
@@ -125,6 +131,9 @@ pub struct MockHost {
     /// Handler invocations derived from execute deliveries, for the
     /// `executions` assertion.
     pub executions: ExecutionLog,
+    /// View reads answered from the fixture's `views` scripts, for the
+    /// `view_reads` assertion.
+    pub reads: ReadLog,
 }
 
 impl MockHost {
@@ -158,6 +167,7 @@ impl MockHost {
     ) -> Self {
         let deliveries: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
         let executions: ExecutionLog = Arc::new(Mutex::new(Vec::new()));
+        let reads: ReadLog = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(HostState {
             secret: secret.to_owned(),
             signing_key: signing_key.map(str::to_owned),
@@ -166,10 +176,12 @@ impl MockHost {
             overrides,
             deliveries: Arc::clone(&deliveries),
             executions: Arc::clone(&executions),
+            reads: Arc::clone(&reads),
             executed: Mutex::new(BTreeMap::new()),
             cursors: Mutex::new(BTreeMap::new()),
             authz_calls: AtomicUsize::new(0),
             dry_run_calls: Mutex::new(BTreeMap::new()),
+            read_calls: Mutex::new(BTreeMap::new()),
         });
         let app = Router::new()
             .route(VERIFY_SESSION_PATH, post(verify_session))
@@ -177,6 +189,7 @@ impl MockHost {
             .route(DRY_RUN_PATH, post(dry_run))
             .route(EXECUTE_PATH, post(execute))
             .route(BUILD_SLOTS_PATH, post(build_slots))
+            .route(READ_VIEW_PATH, post(read_view))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind(bind)
             .await
@@ -189,6 +202,7 @@ impl MockHost {
             addr,
             deliveries,
             executions,
+            reads,
         }
     }
 
@@ -433,6 +447,57 @@ async fn build_slots(
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let built = DeclarativeSlots(slots).build(&params, preview.as_ref());
     axum::Json(json!({ "slots": built })).into_response()
+}
+
+/// §14.10: answers from the fixture's `views` scripts with the same
+/// per-view call-count semantics as the in-process `ScriptedReader`:
+/// `return` → `data`, `fail` → `rejected` with the message as reason.
+async fn read_view(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let parsed = parse(&body);
+    if let Err(refusal) = check_headers(&state, &headers, &body) {
+        return *refusal;
+    }
+    let body = parsed;
+    if let Some(response) = record_and_override(&state, "read_view", &headers, &body).await {
+        return response;
+    }
+    let view_id = body["view_id"].as_str().unwrap_or_default().to_owned();
+    let Some(script) = state
+        .fixture
+        .views
+        .get(&view_id)
+        .map(|script| script.read.clone())
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("no view script for `{view_id}`")})),
+        )
+            .into_response();
+    };
+    state.reads.lock().expect("read log").push(ReadExpectation {
+        view_id: view_id.clone(),
+        params: body["params"].as_object().cloned().unwrap_or_default(),
+    });
+    let call = {
+        let mut calls = state.read_calls.lock().expect("read calls");
+        let counter = calls.entry(view_id).or_insert(0);
+        let call = *counter;
+        *counter += 1;
+        call
+    };
+    let behavior = match &script {
+        ReadScript::One(behavior) => behavior.clone(),
+        ReadScript::Sequence { sequence, then } => sequence.get(call).unwrap_or(then).clone(),
+    };
+    let response = match behavior {
+        ReadBehavior::Return(data) => json!({"outcome": "data", "data": data}),
+        ReadBehavior::Fail(reason) => json!({"outcome": "rejected", "reason": reason}),
+    };
+    axum::Json(response).into_response()
 }
 
 async fn execute(State(state): State<Arc<HostState>>, headers: HeaderMap, body: Bytes) -> Response {

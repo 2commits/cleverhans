@@ -25,7 +25,7 @@ pub enum ConfigError {
     /// A named env var is unset.
     #[error("config: env var `{0}` (named by `{1}`) is not set")]
     MissingEnv(String, &'static str),
-    /// The registry and the actions table disagree.
+    /// The registry and the actions or views table disagree.
     #[error("config: {0}")]
     Coverage(String),
     /// The LLM section is unusable.
@@ -74,6 +74,8 @@ pub struct TimeoutsSection {
     pub execute_ms: Option<u64>,
     /// `build_slots` timeout.
     pub build_slots_ms: Option<u64>,
+    /// `read_view` timeout.
+    pub read_view_ms: Option<u64>,
 }
 
 impl TimeoutsSection {
@@ -87,6 +89,7 @@ impl TimeoutsSection {
             dry_run: ms(self.dry_run_ms, defaults.dry_run),
             execute: ms(self.execute_ms, defaults.execute),
             build_slots: ms(self.build_slots_ms, defaults.build_slots),
+            read_view: ms(self.read_view_ms, defaults.read_view),
         }
     }
 }
@@ -259,6 +262,11 @@ pub struct AgentSection {
     pub max_validation_retries: Option<u8>,
     /// Surface a context summary to the model.
     pub describe_context: Option<bool>,
+    /// How many views one turn reads at most (spec §4.4).
+    pub max_views_per_turn: Option<usize>,
+    /// The largest data one view may show, in bytes of compact JSON
+    /// (spec §4.4). A view over the bound is not shown.
+    pub max_view_bytes: Option<usize>,
 }
 
 impl AgentSection {
@@ -270,7 +278,10 @@ impl AgentSection {
                 .max_validation_retries
                 .unwrap_or(defaults.max_validation_retries),
             describe_context: self.describe_context.unwrap_or(defaults.describe_context),
-            ..defaults
+            max_views_per_turn: self
+                .max_views_per_turn
+                .unwrap_or(defaults.max_views_per_turn),
+            max_view_bytes: self.max_view_bytes.unwrap_or(defaults.max_view_bytes),
         }
     }
 }
@@ -295,6 +306,16 @@ pub struct ActionSection {
     pub slots: Option<BTreeMap<String, SlotScript>>,
 }
 
+/// One `[views."<id>"]` entry (or the `"*"` wildcard template, where
+/// `{view}` is substituted with the view ID).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewSection {
+    /// `"METHOD /path"` of the §14.10 read_view endpoint.
+    #[serde(default)]
+    pub read: Option<String>,
+}
+
 /// The whole `cleverhans.toml`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -316,6 +337,9 @@ pub struct Config {
     /// `[actions]`.
     #[serde(default)]
     pub actions: BTreeMap<String, ActionSection>,
+    /// `[views]` — one read route per registry view (spec §14.10).
+    #[serde(default)]
+    pub views: BTreeMap<String, ViewSection>,
     /// `[telemetry]` — OTLP metrics export (off unless configured).
     #[serde(default)]
     pub telemetry: crate::telemetry::TelemetrySection,
@@ -332,6 +356,13 @@ pub struct ResolvedAction {
     pub build_slots: Option<Route>,
     /// Declarative slots, if configured.
     pub slots: Option<BTreeMap<String, SlotScript>>,
+}
+
+/// The route resolved for one view.
+#[derive(Debug, Clone)]
+pub struct ResolvedView {
+    /// read_view route (§14.10).
+    pub read: Route,
 }
 
 /// Everything `build_app` needs, validated.
@@ -353,6 +384,8 @@ pub struct Resolved {
     pub agent: AgentConfig,
     /// Per-action routes and slots.
     pub actions: BTreeMap<String, ResolvedAction>,
+    /// Per-view read routes; one for every registry view.
+    pub views: BTreeMap<String, ResolvedView>,
 }
 
 impl Config {
@@ -457,6 +490,7 @@ impl Config {
                 )));
             }
         }
+        let views = self.resolve_views(schema)?;
         Ok(Resolved {
             bind: self.server.bind.clone(),
             path: self.server.path.clone(),
@@ -474,6 +508,50 @@ impl Config {
             authorize: Route::from_str(&self.authz.endpoint)?,
             agent: self.agent.resolve(),
             actions,
+            views,
         })
+    }
+
+    /// §14.10: every registry view needs a read route — the service must
+    /// not start with a view it cannot read — and every `[views."<id>"]`
+    /// entry must name a view of the registry.
+    fn resolve_views(
+        &self,
+        schema: &RegistrySchema,
+    ) -> Result<BTreeMap<String, ResolvedView>, ConfigError> {
+        let wildcard = self.views.get("*");
+        let mut views = BTreeMap::new();
+        for def in &schema.views {
+            let read = self
+                .views
+                .get(&def.id)
+                .and_then(|section| section.read.clone())
+                .or_else(|| {
+                    wildcard
+                        .and_then(|section| section.read.as_deref())
+                        .map(|route| route.replace("{view}", &def.id))
+                })
+                .ok_or_else(|| {
+                    ConfigError::Coverage(format!(
+                        "view `{}` has no read route (add [views.\"{}\"] or a \
+                         [views.\"*\"] wildcard)",
+                        def.id, def.id
+                    ))
+                })?;
+            views.insert(
+                def.id.clone(),
+                ResolvedView {
+                    read: Route::from_str(&read)?,
+                },
+            );
+        }
+        for id in self.views.keys() {
+            if id != "*" && !views.contains_key(id) {
+                return Err(ConfigError::Coverage(format!(
+                    "[views.\"{id}\"] matches no view in the registry"
+                )));
+            }
+        }
+        Ok(views)
     }
 }
