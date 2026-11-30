@@ -1,0 +1,18 @@
+{
+  "name": "suggestion_failed_with_note",
+  "description": "A failed suggestion_result ends the request as failed and keeps its note. A problem with a suggestion request is reported in its result, not as an error, so the session's last error stays empty (spec §6.3).",
+  "spec": ["6.3"],
+  "steps": [
+    { "client": { "request_suggestion": "note.summary.suggest" } },
+    { "assert_sent": { "type": "request_suggestion", "request_id": { "$bind": "RQ" } } },
+    { "server": { "type": "suggestion_result", "request_id": { "$ref": "RQ" },
+                  "suggestion_id": "note.summary.suggest", "status": "failed",
+                  "proposal_ids": [], "note": "not a registered suggestion point" } },
+    { "assert": { "suggesting": false,
+                  "last_error": null,
+                  "suggestions": [ { "request_id": { "$ref": "RQ" },
+                                     "status": "failed",
+                                     "note": "not a registered suggestion point",
+                                     "proposal_ids": [] } ] } }
+  ]
+}

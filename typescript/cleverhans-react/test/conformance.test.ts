@@ -21,6 +21,7 @@ interface ClientAction {
   update_context?: AppContext;
   confirm?: string;
   reject?: string;
+  request_suggestion?: string;
 }
 
 interface ClientVectorStep {
@@ -55,19 +56,36 @@ function loadVectors(): ClientVector[] {
 
 /**
  * Projects the snapshot into the vector-visible shape: `pending_count`
- * replaces the pending array, transcript/proposals keep only the fields
- * vectors assert on.
+ * replaces the pending array, transcript/proposals/suggestions keep only
+ * the fields vectors assert on. A proposal's `turn` is the index in
+ * `transcript` of the user turn it is anchored to, or null.
  */
 function project(snapshot: SessionSnapshot): Record<string, unknown> {
+  const turnIndex = (turnId: string | null): number | null => {
+    const index = snapshot.transcript.findIndex((entry) => entry.id === turnId);
+    return index === -1 ? null : index;
+  };
   return {
     busy: snapshot.busy,
     pending_count: snapshot.pending.length,
     transcript: snapshot.transcript.map(({ role, text }) => ({ role, text })),
     proposals: snapshot.proposals.map((view) => ({
+      proposal_id: view.proposal.proposal_id,
       state: view.state,
       working: view.working,
+      request_id: view.requestId,
+      turn: turnIndex(view.turnId),
       ...(view.reason !== undefined ? { reason: view.reason } : {}),
       ...(view.result !== undefined ? { result: view.result } : {}),
+    })),
+    suggesting: snapshot.suggesting,
+    suggestions: snapshot.suggestions.map((view) => ({
+      request_id: view.requestId,
+      suggestion_id: view.suggestionId,
+      status: view.status,
+      proposal_ids: view.proposalIds,
+      ...(view.value !== undefined ? { value: view.value } : {}),
+      ...(view.note !== undefined ? { note: view.note } : {}),
     })),
     last_error: snapshot.lastError
       ? {
@@ -79,6 +97,31 @@ function project(snapshot: SessionSnapshot): Record<string, unknown> {
   };
 }
 
+/**
+ * Replaces `{"$ref": "NAME"}` in a scripted server event with the bound
+ * value, so a vector can echo an ID the client generated (a `request_id`).
+ */
+function substituteRefs(value: unknown, bindings: Bindings, at: string): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => substituteRefs(item, bindings, at));
+  }
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value);
+    const [first] = entries;
+    if (entries.length === 1 && first !== undefined && first[0] === "$ref") {
+      const name = String(first[1]);
+      if (!bindings.has(name)) {
+        throw new Error(`${at}: $ref ${name} is not bound`);
+      }
+      return bindings.get(name);
+    }
+    return Object.fromEntries(
+      entries.map(([key, child]) => [key, substituteRefs(child, bindings, at)]),
+    );
+  }
+  return value;
+}
+
 function runClientAction(session: AgentSession, action: ClientAction): void {
   if (action.send_message !== undefined) {
     session.sendMessage(action.send_message);
@@ -88,6 +131,8 @@ function runClientAction(session: AgentSession, action: ClientAction): void {
     session.confirm(action.confirm);
   } else if (action.reject !== undefined) {
     session.reject(action.reject);
+  } else if (action.request_suggestion !== undefined) {
+    session.requestSuggestion(action.request_suggestion);
   } else {
     throw new Error(`unknown client action: ${JSON.stringify(action)}`);
   }
@@ -100,6 +145,7 @@ describe("client conformance vectors", () => {
       const session = new AgentSession(transport, {
         context: CONTEXT,
         workingTimeoutMs: null,
+        suggestionTimeoutMs: null,
       });
       const bindings: Bindings = new Map();
       try {
@@ -108,7 +154,7 @@ describe("client conformance vectors", () => {
           if (step.client) {
             runClientAction(session, step.client);
           } else if (step.server) {
-            transport.emit(step.server);
+            transport.emit(substituteRefs(step.server, bindings, at) as ServerEvent);
           } else if (step.assert) {
             matchValue(step.assert, project(session.getSnapshot()), bindings, at);
           } else if (step.assert_sent) {

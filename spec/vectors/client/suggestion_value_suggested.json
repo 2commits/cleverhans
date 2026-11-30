@@ -1,0 +1,27 @@
+{
+  "name": "suggestion_value_suggested",
+  "description": "A value suggestion: the client sends request_suggestion with the point and a request_id of its own, tracks the request as pending, then folds the suggestion_result for that request_id as suggested with the value. The value is held for the app; the client applies nothing (spec §12, invariant 18).",
+  "spec": ["4.5", "6.2", "6.3", "12"],
+  "steps": [
+    { "client": { "request_suggestion": "note.title.suggest" } },
+    { "assert_sent": { "$keys": ["type", "suggestion_id", "request_id"] } },
+    { "assert_sent": { "type": "request_suggestion",
+                       "suggestion_id": "note.title.suggest",
+                       "request_id": { "$bind": "RQ" } } },
+    { "assert": { "suggesting": true,
+                  "suggestions": [ { "request_id": { "$ref": "RQ" },
+                                     "suggestion_id": "note.title.suggest",
+                                     "status": "pending",
+                                     "proposal_ids": [] } ] } },
+    { "server": { "type": "suggestion_result", "request_id": { "$ref": "RQ" },
+                  "suggestion_id": "note.title.suggest", "status": "suggested",
+                  "value": "Weekly review", "proposal_ids": [] } },
+    { "assert": { "suggesting": false,
+                  "transcript": [],
+                  "proposals": [],
+                  "suggestions": [ { "request_id": { "$ref": "RQ" },
+                                     "status": "suggested",
+                                     "value": "Weekly review",
+                                     "proposal_ids": [] } ] } }
+  ]
+}
