@@ -124,26 +124,38 @@ fn decode_tool_name(tool_name: &str) -> String {
     tool_name.replace("__", ".")
 }
 
-/// Renders a [`CompletionRequest`] as a Chat Completions body. The system
-/// turn stays in `messages`; `Tool` turns become user-role messages for the
+/// Renders a [`CompletionRequest`] as a Chat Completions body. Every system
+/// turn — the agent sends its prompt first and its context note last — is
+/// joined into one `system` message at the start of `messages`: chat
+/// templates such as Qwen's refuse a system message anywhere else ("System
+/// message must be at the beginning"), and templates that require
+/// alternating user and assistant roles refuse a second one.
+/// `Tool` turns become user-role messages for the
 /// same reason as in the Anthropic provider — proposal outcomes resolve
 /// out-of-band, there is no tool-call/tool-result pairing to preserve, and
 /// OpenAI-format servers reject a `tool` message without a matching
 /// `tool_call_id`. No `tool_choice`, sampling parameters or `max_tokens`:
 /// the server's defaults apply.
 fn build_body(config: &OpenAiConfig, request: &CompletionRequest, stream: bool) -> Value {
-    let messages: Vec<Value> = request
-        .messages
-        .iter()
-        .map(|turn| {
-            let role = match turn.role {
-                ChatRole::System => "system",
-                ChatRole::User | ChatRole::Tool => "user",
-                ChatRole::Assistant => "assistant",
-            };
-            json!({"role": role, "content": turn.content})
-        })
-        .collect();
+    let mut system_parts = Vec::new();
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for turn in &request.messages {
+        let role = match turn.role {
+            ChatRole::System => {
+                system_parts.push(turn.content.as_str());
+                continue;
+            }
+            ChatRole::User | ChatRole::Tool => "user",
+            ChatRole::Assistant => "assistant",
+        };
+        messages.push(json!({"role": role, "content": turn.content}));
+    }
+    if !system_parts.is_empty() {
+        messages.insert(
+            0,
+            json!({"role": "system", "content": system_parts.join("\n\n")}),
+        );
+    }
     let tools: Vec<Value> = request
         .tools
         .iter()
@@ -632,6 +644,38 @@ mod tests {
             assert_eq!(body["messages"][0]["role"], json!("system"));
             assert_eq!(body["model"], json!("qwen"));
             assert_eq!(body["stream"], json!(false));
+        }
+
+        #[test]
+        fn a_trailing_system_turn_joins_the_leading_system_message() {
+            let mut request = request();
+            request.messages.push(ChatTurn {
+                role: ChatRole::System,
+                content: "Current app context: route `/notes`.".to_owned(),
+            });
+
+            let body = build_body(&config(), &request, false);
+
+            let messages = body["messages"].as_array().expect("messages");
+            let roles: Vec<&str> = messages
+                .iter()
+                .map(|m| m["role"].as_str().expect("role"))
+                .collect();
+            assert_eq!(roles, vec!["system", "user", "user"]);
+            assert_eq!(
+                messages[0]["content"],
+                json!("You propose, never execute.\n\nCurrent app context: route `/notes`.")
+            );
+        }
+
+        #[test]
+        fn a_request_without_system_turns_sends_no_system_message() {
+            let mut request = request();
+            request.messages.remove(0);
+
+            let body = build_body(&config(), &request, false);
+
+            assert_eq!(body["messages"][0]["role"], json!("user"));
         }
 
         #[test]
