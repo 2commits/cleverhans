@@ -77,12 +77,8 @@ impl HttpDriver {
             .header("content-type", "application/json")
             .body(Body::from(body.to_owned()))
             .map_err(|err| err.to_string())?;
-        let response = self
-            .router
-            .clone()
-            .oneshot(request)
-            .await
-            .map_err(|err| err.to_string())?;
+        // The router's error type is `Infallible`.
+        let Ok(response) = self.router.clone().oneshot(request).await;
         let status = response.status();
         let content_type = response
             .headers()
