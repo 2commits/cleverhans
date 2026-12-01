@@ -273,7 +273,10 @@ impl<P: Send + Sync> Agent<P> {
     ) -> CompletionRequest {
         let mut messages = vec![self.system_turn()];
         let tools = match turn {
-            Turn::Chat { trigger } => {
+            Turn::Chat {
+                trigger,
+                explaining,
+            } => {
                 messages.reserve(session.history.len() + 2);
                 for (index, entry) in session.history.iter().enumerate() {
                     if index == *trigger {
@@ -281,7 +284,11 @@ impl<P: Send + Sync> Agent<P> {
                     }
                     messages.push(entry.clone());
                 }
-                self.registry.tool_defs()
+                if *explaining {
+                    Vec::new()
+                } else {
+                    self.registry.tool_defs()
+                }
             }
             Turn::Suggestion(suggestion) => {
                 messages.extend(views.cloned());
@@ -436,8 +443,16 @@ impl<P: Send + Sync> Agent<P> {
         });
         let named = session.context.views.clone();
         let views = self.read_views(session, &named).await;
-        self.run_turn(session, Turn::Chat { trigger }, views, emit)
-            .await;
+        self.run_turn(
+            session,
+            Turn::Chat {
+                trigger,
+                explaining: false,
+            },
+            views,
+            emit,
+        )
+        .await;
     }
 
     /// Answers a `RequestSuggestion` (spec §4.5, §5, §6.3) with exactly one
@@ -618,6 +633,7 @@ impl<P: Send + Sync> Agent<P> {
             // full text (clients that ignore deltas stay correct).
             let mut segment: Option<(String, String)> = None;
             let mut retry_failure = None;
+            let mut explain_failure = None;
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(CompletionChunk::TextDelta(delta)) => match &mut turn {
@@ -645,6 +661,18 @@ impl<P: Send + Sync> Agent<P> {
                         if Self::close_text(session, &mut turn, &mut segment, emit).is_err() {
                             return;
                         }
+                        // The explanation was offered no tools: a call now
+                        // is ignored, and the fixed decline stands in.
+                        if let (
+                            Turn::Chat {
+                                explaining: true, ..
+                            },
+                            Some(failure),
+                        ) = (&turn, &pending_failure)
+                        {
+                            let _ = emit.send(self.decline(session, failure));
+                            return;
+                        }
                         match self.tool_call(session, &mut turn, name, arguments).await {
                             CallOutcome::Proposed(proposal) => {
                                 if emit.send(ServerEvent::ActionProposal(proposal)).is_err() {
@@ -665,10 +693,14 @@ impl<P: Send + Sync> Agent<P> {
                                 break;
                             }
                             CallOutcome::Failed(failure) => match &mut turn {
+                                // The failure note in history asks the model
+                                // to say why; one more completion, without
+                                // tools, lets it say so in the user's own
+                                // language. The rest of this response is
+                                // dropped.
                                 Turn::Chat { .. } => {
-                                    if emit.send(self.decline(session, &failure)).is_err() {
-                                        return;
-                                    }
+                                    explain_failure = Some(failure);
+                                    break;
                                 }
                                 Turn::Suggestion(suggestion) => {
                                     suggestion.final_failure = Some(failure.to_string());
@@ -696,6 +728,13 @@ impl<P: Send + Sync> Agent<P> {
             // defensively if the stream ended mid-segment.
             if Self::close_text(session, &mut turn, &mut segment, emit).is_err() {
                 return;
+            }
+            if let Some(failure) = explain_failure {
+                if let Turn::Chat { explaining, .. } = &mut turn {
+                    *explaining = true;
+                }
+                pending_failure = Some(failure);
+                continue;
             }
             let Some(failure) = retry_failure else {
                 return;
@@ -833,6 +872,8 @@ impl<P: Send + Sync> Agent<P> {
         .map_err(|_| ())
     }
 
+    /// The fixed decline: used only when the model could not word the
+    /// failure itself, because its explanation failed or called a tool.
     fn decline(&self, session: &mut Session<P>, failure: &ValidationFailure) -> ServerEvent {
         ServerEvent::ChatMessage {
             msg_id: session.next_msg_id(),
@@ -1079,7 +1120,10 @@ impl<P: Send + Sync> Agent<P> {
 enum Turn<'t, 'r> {
     /// A `UserMessage`: prose streams to the client as `ChatMessage`s and
     /// into history; the user's message is the history entry at `trigger`.
-    Chat { trigger: usize },
+    /// `explaining` is set for the one completion, offered no tools, in
+    /// which the model tells the user in its own words why a call failed
+    /// that it cannot fix.
+    Chat { trigger: usize, explaining: bool },
     /// A `RequestSuggestion` at a registered point (spec §4.5, §5).
     Suggestion(&'t mut SuggestionTurn<'r>),
 }

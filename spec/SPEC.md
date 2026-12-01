@@ -509,7 +509,12 @@ Run by the framework before any proposal is emitted. All checks MUST pass:
    principal and its preview attached.
 
 On failure the proposal becomes `invalid` and is never rendered; the agent SHOULD
-respond conversationally instead (disambiguate, decline, or explain).
+respond conversationally instead (disambiguate, decline, or explain). A failure the model
+can fix (a mistyped or unknown parameter) is fed back for a bounded retry. For one it
+cannot fix (an authorization denial, a failed dry-run, an unresolved context parameter,
+retries spent), the agent SHOULD let the model word the decline: one more completion,
+offered no tools, with the failure in its context, so the user hears why in their own
+language. A fixed decline is the fallback when that completion fails or calls a tool.
 
 ### 7.2 Dry-run
 

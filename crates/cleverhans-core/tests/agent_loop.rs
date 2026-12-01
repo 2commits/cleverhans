@@ -342,12 +342,22 @@ async fn exhausted_retries_decline_conversationally() {
 
     let events = send_message(&agent, &mut session).await;
 
+    // The script has no third turn, so the explanation fails and the fixed
+    // decline stands in.
     assert!(
         matches!(&events[..], [ServerEvent::ChatMessage { text, .. }] if text.contains("made.up")),
         "exhaustion must decline, got {events:?}"
     );
     let recorded = requests.requests();
-    assert_eq!(recorded.len(), 2, "retry budget of 1 means exactly 2 calls");
+    assert_eq!(
+        recorded.len(),
+        3,
+        "retry budget of 1 means 2 attempts, then 1 explanation"
+    );
+    assert!(
+        recorded[2].tools.is_empty(),
+        "the explanation is offered no tools"
+    );
 }
 
 /// Registry with one action whose only param is context-sourced — paired
@@ -389,6 +399,7 @@ async fn unresolved_context_param_feedback_frames_the_failure_as_momentary() {
             name: "doc.touch".to_owned(),
             arguments: JsonMap::new(),
         }],
+        vec![CompletionItem::Text("Open a document first.".to_owned())],
         vec![CompletionItem::Text("understood".to_owned())],
     ]));
     let agent = Agent::with_config(
@@ -400,17 +411,24 @@ async fn unresolved_context_param_feedback_frames_the_failure_as_momentary() {
     );
     let mut session = Session::new(User { allowed: true });
 
-    // Turn 1: the resolution miss declines without spending retries.
+    // Turn 1: the resolution miss is not retried; the model words it.
     let events = send_message(&agent, &mut session).await;
     assert!(
-        matches!(&events[..], [ServerEvent::ChatMessage { text, .. }] if text.contains("documentId")),
-        "unresolved context param must decline, got {events:?}"
+        events.iter().any(|event| matches!(
+            event,
+            ServerEvent::ChatMessage { text, done: true, .. } if text == "Open a document first."
+        )),
+        "the model must word the decline, got {events:?}"
     );
 
-    // Turn 2: the model must see guidance that the miss was momentary, not
-    // the generic fix-your-arguments advice.
+    // Its explanation, offered no tools, must see guidance that the miss
+    // was momentary, not the generic fix-your-arguments advice.
     send_message(&agent, &mut session).await;
     let recorded = llm.requests();
+    assert!(
+        recorded[1].tools.is_empty(),
+        "the explanation is offered no tools"
+    );
     let tool_turn = recorded[1]
         .messages
         .iter()
@@ -436,14 +454,54 @@ async fn unauthorized_failure_never_retries() {
 
     let events = send_message(&agent, &mut session).await;
 
+    // The script has no second turn, so the explanation fails and the
+    // fixed decline stands in.
     assert!(
         matches!(&events[..], [ServerEvent::ChatMessage { text, .. }] if text.contains("not authorized")),
-        "authz denial must decline immediately, got {events:?}"
+        "authz denial must decline, got {events:?}"
     );
     let recorded = requests.requests();
     assert_eq!(
         recorded.len(),
-        1,
-        "non-fixable failures must not spend the retry budget"
+        2,
+        "no retry: the second call is the explanation"
+    );
+    assert!(
+        recorded[1].tools.is_empty(),
+        "the explanation is offered no tools, so it cannot retry"
+    );
+}
+
+#[tokio::test]
+async fn the_model_words_a_failure_it_cannot_fix_in_the_users_language() {
+    let (agent, requests) = agent(
+        vec![
+            good_call(),
+            vec![CompletionItem::Text("Det har du ikke lov til.".to_owned())],
+        ],
+        AgentConfig::default(),
+    );
+    let mut session = Session::new(User { allowed: false });
+
+    let events = send_message(&agent, &mut session).await;
+
+    let finals: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::ChatMessage {
+                text, done: true, ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finals, ["Det har du ikke lov til."], "{events:?}");
+    let explanation = &requests.requests()[1];
+    assert!(explanation.tools.is_empty());
+    assert!(
+        explanation
+            .messages
+            .iter()
+            .any(|turn| turn.role == ChatRole::Tool && turn.content.contains("not authorized")),
+        "the explanation sees the failure"
     );
 }
