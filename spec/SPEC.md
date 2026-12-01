@@ -602,8 +602,11 @@ preview.
 authorize(principal: Principal, action_id: string, params: ValidatedParams) -> Allow | Deny(reason)
 ```
 
-Called at propose time and again at confirm time. The framework treats it as opaque; the
-app maps it onto its real permission system.
+Called at propose time and again at confirm time, and before every read of a view (§4.4),
+with the action's or the view's `id`. The framework treats it as opaque; the app maps it onto
+its real permission system. A registry entry's `authz_key` is the app's own key for that
+mapping: the framework never reads it, and an app that decides by key looks it up from the
+`id`.
 
 ### 9.4 LLM provider
 
