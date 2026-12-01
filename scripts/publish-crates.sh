@@ -9,15 +9,21 @@
 #
 # Used by .github/workflows/release.yml; runs locally too (needs
 # CARGO_REGISTRY_TOKEN or `cargo login`).
+#
+#   scripts/publish-crates.sh --check-order   # CI: the order below is valid
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Dependency order: every crate only depends on ones before it.
+# Dependency order: every crate only depends on ones before it. That
+# includes dev-dependencies: one that carries a version (`workspace = true`
+# does) must already be on crates.io when `cargo publish` packages the crate.
 CRATES=(
   cleverhans-core
   cleverhans-ws-core
   cleverhans-ws
+  cleverhans-webhook
+  cleverhans-conformance
   cleverhans-http
   cleverhans-llm-anthropic
   cleverhans-llm-ollama
@@ -25,10 +31,39 @@ CRATES=(
   cleverhans-evals
   cleverhans-codegen
   cleverhans
-  cleverhans-webhook
-  cleverhans-conformance
   cleverhans-serve
 )
+
+# Fails when a publishable workspace crate is missing from CRATES, or when a
+# crate depends (normal, build, or versioned dev) on one listed after it.
+check_order() {
+  cargo metadata --format-version 1 --no-deps \
+    | python3 -c '
+import json, sys
+order = sys.argv[1:]
+meta = json.load(sys.stdin)
+members = {p["name"]: p for p in meta["packages"]}
+publishable = {n for n, p in members.items() if p.get("publish") != []}
+problems = [f"{n} is publishable but not in CRATES" for n in sorted(publishable - set(order))]
+problems += [f"{n} is in CRATES but not publishable" for n in order if n not in publishable]
+for i, name in enumerate(order):
+    for dep in members.get(name, {}).get("dependencies", []):
+        dev_without_version = dep.get("kind") == "dev" and dep.get("req") == "*"
+        needed = dep["name"]
+        if needed in members and not dev_without_version and needed not in order[:i]:
+            problems.append(f"{name} needs {needed} published first")
+for p in problems:
+    print("publish order: " + p, file=sys.stderr)
+sys.exit(1 if problems else 0)
+' "${CRATES[@]}"
+}
+
+if [ "${1:-}" = "--check-order" ]; then
+  check_order
+  echo "publish order ok (${#CRATES[@]} crates)"
+  exit 0
+fi
+check_order
 
 VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
 echo "publishing workspace version $VERSION"

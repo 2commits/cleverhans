@@ -94,6 +94,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # `cargo package --workspace` resolves sibling crates locally, so it
+      # cannot see an order that fails on crates.io; this check can.
+      - run: scripts/publish-crates.sh --check-order
       # Full verify (no --no-verify): builds each crate from its packaged
       # tarball, catching files that live outside the crate directory —
       # exactly what `cargo publish` will do at release time.
