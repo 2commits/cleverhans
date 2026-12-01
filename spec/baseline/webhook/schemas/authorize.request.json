@@ -11,7 +11,7 @@
     "session_id": { "type": "string" },
     "action_id": {
       "type": "string",
-      "description": "A registered action ID (SPEC.md §3)."
+      "description": "A registered action ID (SPEC.md §3), or — before a view is read — a registered view ID (§4.4, §14.4)."
     },
     "params": {
       "type": "object",
