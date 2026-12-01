@@ -8,7 +8,7 @@
     [ { "tool_call": { "name": "transaction.coBuyer.remove", "arguments": {} } } ]
   ],
   "authz": { "default": "allow" },
-  "bindings": { "grpc": "skip" },
+  "bindings": { "grpc": "skip", "http": "skip" },
   "frames": [
     { "raw": "{\"type\":\"frobnicate\"}" },
     { "json": { "type": "init", "spec_version": "0.1.0-draft",

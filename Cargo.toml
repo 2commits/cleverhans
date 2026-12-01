@@ -8,6 +8,7 @@ members = [
     "crates/cleverhans-evals",
     "crates/cleverhans-ffi",
     "crates/cleverhans-grpc",
+    "crates/cleverhans-http",
     "crates/cleverhans-llm-anthropic",
     "crates/cleverhans-llm-ollama",
     "crates/cleverhans-llm-openai",
@@ -32,6 +33,7 @@ default-members = [
     "crates/cleverhans-evals",
     "crates/cleverhans-ffi",
     "crates/cleverhans-grpc",
+    "crates/cleverhans-http",
     "crates/cleverhans-llm-anthropic",
     "crates/cleverhans-llm-ollama",
     "crates/cleverhans-llm-openai",
@@ -54,6 +56,7 @@ repository = "https://github.com/2commits/cleverhans"
 cleverhans-core = { path = "crates/cleverhans-core", version = "0.2.0" }
 cleverhans-ws-core = { path = "crates/cleverhans-ws-core", version = "0.2.0" }
 cleverhans-ws = { path = "crates/cleverhans-ws", version = "0.2.0" }
+cleverhans-http = { path = "crates/cleverhans-http", version = "0.2.0" }
 cleverhans-llm-anthropic = { path = "crates/cleverhans-llm-anthropic", version = "0.2.0" }
 cleverhans-llm-ollama = { path = "crates/cleverhans-llm-ollama", version = "0.2.0" }
 cleverhans-llm-openai = { path = "crates/cleverhans-llm-openai", version = "0.2.0" }

@@ -129,6 +129,10 @@ fn context_note(context: &Context) -> String {
 /// Per-stream state, bound to one principal for its whole lifetime.
 pub struct Session<P> {
     /// The authenticated principal; the framework never constructs one.
+    /// The agent reads it anew at every check and keeps nothing derived
+    /// from it, so a binding that authenticates every request may replace
+    /// it with a fresh value of the same principal between messages (spec
+    /// §11, the HTTP + NDJSON binding).
     pub principal: P,
     context: Context,
     context_seq: u64,

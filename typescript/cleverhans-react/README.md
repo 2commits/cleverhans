@@ -2,7 +2,7 @@
 
 Headless React frontend for
 [CleverHans](https://github.com/2commits/cleverhans) — session store, hooks,
-block router, proposal primitives, and the WebSocket transport. No styles,
+block router, proposal primitives, and the WebSocket and HTTP transports. No styles,
 no components you didn't write; pair with
 [`@cleverhans/ui`](https://www.npmjs.com/package/@cleverhans/ui) for the
 styled 10-minute path.
@@ -49,7 +49,42 @@ const session = new AgentSession(
 - After an `error` with `recoverable: false` the server ends the session and
   closes the socket with code 1008 and the error code as the reason.
 
-SSR-safe: without a `WebSocket` global the transport is inert, and the
+## HTTP transport
+
+For a backend that mounts the HTTP + NDJSON binding (Rust:
+`cleverhans::http::HttpBinding`), typically behind a server-side proxy that
+forwards plain HTTP and cannot carry a WebSocket upgrade:
+
+```ts
+import { AgentSession, createHttpTransport } from "@cleverhans/react";
+
+const session = new AgentSession(
+  createHttpTransport({
+    baseUrl: "/api/assistant",
+    headers: async () => ({ authorization: `Bearer ${await currentToken()}` }), // optional
+  }),
+  { context: { route: "/documents", selected_record_id: null } },
+);
+```
+
+- `init` goes to `POST {baseUrl}/sessions`, which answers the session ID;
+  every later message to `POST {baseUrl}/sessions/{id}/events`, one at a
+  time, in order. Each line of the streamed `application/x-ndjson` answer
+  reaches the session as it arrives.
+- Options: `baseUrl`, `fetch` (injectable), `headers` (an object, or a
+  function called before every request), `credentials` (passed to `fetch`),
+  `onTransportError`. `close()` aborts the request in flight.
+- When the session cannot go on, the transport delivers an `error` with
+  `recoverable: false`, so pending suggestions fail and `lastError` is set:
+  the server's own error (a `400` answer to `init`, or an answer line);
+  `session_ended` (`HTTP_SESSION_ENDED`) when the server answers `404`
+  because the session expired, ended or was replaced; `transport_error`
+  (`HTTP_TRANSPORT_ERROR`) for a network failure or another status. These two
+  codes are the transport's own; the server never sends them. Every message
+  sent after that gets a `session_ended` error. Open a new session to go on.
+
+SSR-safe: without a `WebSocket` global the WebSocket transport is inert
+(without a `window` and an injected `fetch`, the HTTP transport is), and the
 build carries `"use client"`. Generate `BlockSlotsMap`/`ActionParamsMap`
 from your registry with `npx cleverhans-codegen` (ships with
 `@cleverhans/node`).

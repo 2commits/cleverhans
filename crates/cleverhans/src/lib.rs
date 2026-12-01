@@ -24,6 +24,8 @@
 //! Feature map (all off by default; the core protocol is always there):
 //!
 //! - `ws` — WebSocket + JSON binding for axum ([`ws`])
+//! - `http` — HTTP + NDJSON binding for axum ([`http`]), for a frontend
+//!   that reaches the backend through a proxy that forwards plain HTTP
 //! - `anthropic` / `ollama` / `openai` — LLM providers ([`anthropic`],
 //!   [`ollama`], [`openai`]: OpenAI-compatible servers such as vLLM) and the
 //!   [`llm::from_env`] bootstrap
@@ -41,6 +43,10 @@ pub use cleverhans_core::test_util;
 /// The axum WebSocket binding (feature `ws`).
 #[cfg(feature = "ws")]
 pub use cleverhans_ws as ws;
+
+/// The axum HTTP + NDJSON binding (feature `http`).
+#[cfg(feature = "http")]
+pub use cleverhans_http as http;
 
 /// The Anthropic Messages API provider (feature `anthropic`).
 #[cfg(feature = "anthropic")]
@@ -89,6 +95,12 @@ pub mod prelude {
 
     #[cfg(feature = "ws")]
     pub use cleverhans_ws::{PrincipalExtractor, agent_router, agent_router_from_extension};
+
+    #[cfg(feature = "http")]
+    pub use cleverhans_http::HttpBinding;
+    // The same trait as the WebSocket binding's, named once.
+    #[cfg(all(feature = "http", not(feature = "ws")))]
+    pub use cleverhans_http::PrincipalExtractor;
 
     #[cfg(feature = "anthropic")]
     pub use cleverhans_llm_anthropic::{AnthropicConfig, AnthropicProvider};

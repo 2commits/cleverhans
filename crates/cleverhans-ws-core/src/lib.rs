@@ -15,6 +15,13 @@
 //! ended and *why* ([`SessionEnd`]), and the binding closes its connection
 //! (the axum adapter sends a WebSocket close frame with
 //! [`SessionEnd::close_code`] and [`SessionEnd::close_reason`]).
+//!
+//! Request-shaped bindings, where each client message arrives in its own
+//! request (the HTTP + NDJSON binding, spec §11), drive the pump too: the
+//! request that opens a session goes through [`FramePump::handle_opening_frame`],
+//! every later one through [`FramePump::handle_bytes`], and
+//! [`FramePump::replace_principal`] hands the session the principal of each
+//! request.
 
 use std::sync::Arc;
 
@@ -131,8 +138,11 @@ impl SessionEnd {
     }
 
     /// The `reason` reported on the `cleverhans::telemetry::session`
-    /// `closed` event (a static string, as the telemetry contract needs).
-    fn telemetry_reason(&self) -> &'static str {
+    /// `closed` event (a static string, as the telemetry contract needs):
+    /// `init_required`, `unsupported_spec_version`, `encode_failed` or
+    /// `unrecoverable_error`.
+    #[must_use]
+    pub fn telemetry_reason(&self) -> &'static str {
         match self.code.as_str() {
             "init_required" => "init_required",
             "unsupported_spec_version" => "unsupported_spec_version",
@@ -171,8 +181,10 @@ enum Decoded {
     Malformed(String),
 }
 
-fn decode(frame: &str) -> Decoded {
-    let value: Value = match serde_json::from_str(frame) {
+/// Decodes one frame. JSON is UTF-8 (RFC 8259 §8.1), so bytes that are not
+/// UTF-8 are malformed like any other frame that is not JSON.
+fn decode(frame: &[u8]) -> Decoded {
+    let value: Value = match serde_json::from_slice(frame) {
         Ok(value) => value,
         Err(err) => return Decoded::Malformed(err.to_string()),
     };
@@ -234,17 +246,100 @@ impl<P: Send + Sync> FramePump<P> {
         FrameOutcome::Closed(end)
     }
 
-    /// Handles one inbound frame, delivering outbound frames to `sink`.
+    /// Whether the session has accepted its `Init` (spec §6.1).
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Replaces the session's principal with a fresh value and returns the
+    /// old one. A binding that authenticates every request (the HTTP +
+    /// NDJSON binding, spec §11) calls it before each message, after it
+    /// has checked that the request comes from the principal the session
+    /// belongs to, so a refreshed credential or a changed permission
+    /// applies to that message at once. The agent reads the principal
+    /// anew at every check (authorization, mandate, dry-run, view reads,
+    /// confirm-time revalidation, execution) and keeps nothing derived
+    /// from it.
+    pub fn replace_principal(&mut self, principal: P) -> P {
+        std::mem::replace(&mut self.session.principal, principal)
+    }
+
+    /// Handles one inbound text frame, delivering outbound frames to
+    /// `sink`.
     pub async fn handle_frame(
         &mut self,
         agent: &Agent<P>,
         frame: &str,
         sink: &mut impl EventSink,
     ) -> FrameOutcome {
+        self.handle_bytes(agent, frame.as_bytes(), sink).await
+    }
+
+    /// Handles one inbound message given as bytes — a request body, for
+    /// example. Exactly [`Self::handle_frame`]; bytes that are not UTF-8
+    /// are a malformed message.
+    pub async fn handle_bytes(
+        &mut self,
+        agent: &Agent<P>,
+        frame: &[u8],
+        sink: &mut impl EventSink,
+    ) -> FrameOutcome {
+        self.handle_decoded(agent, decode(frame), sink).await
+    }
+
+    /// Handles the message that opens a session in a request-shaped
+    /// binding (the HTTP + NDJSON binding, spec §11), where no later
+    /// message can carry the `Init`. Exactly [`Self::handle_bytes`], except
+    /// that a message of a type this binding does not know is answered with
+    /// `init_required` too, as any other first message that is not `Init`:
+    /// there is no session yet in which to ignore it.
+    ///
+    /// The session is open when the call leaves the pump initialized and
+    /// not closed ([`Self::is_initialized`], [`Self::is_closed`]).
+    pub async fn handle_opening_frame(
+        &mut self,
+        agent: &Agent<P>,
+        frame: &[u8],
+        sink: &mut impl EventSink,
+    ) -> FrameOutcome {
+        let decoded = decode(frame);
+        if self.end.is_none()
+            && !self.initialized
+            && let Decoded::Unknown(kind) = &decoded
+        {
+            tracing::warn!(
+                event = kind.as_str(),
+                "opening message was not init; closing"
+            );
+            return self.refuse_uninitialized(sink).await;
+        }
+        self.handle_decoded(agent, decoded, sink).await
+    }
+
+    /// Answers a first message that is not `Init` and ends the session
+    /// (spec §6.1).
+    async fn refuse_uninitialized(&mut self, sink: &mut impl EventSink) -> FrameOutcome {
+        let _ = sink
+            .emit(error_json(
+                "init_required",
+                "first message on a stream must be `init` (spec §6.1)",
+                false,
+            ))
+            .await;
+        self.close(SessionEnd::new("init_required"))
+    }
+
+    async fn handle_decoded(
+        &mut self,
+        agent: &Agent<P>,
+        decoded: Decoded,
+        sink: &mut impl EventSink,
+    ) -> FrameOutcome {
         if let Some(end) = &self.end {
             return FrameOutcome::Closed(end.clone());
         }
-        let event = match decode(frame) {
+        let event = match decoded {
             Decoded::Event(event) => event,
             Decoded::Unknown(kind) => {
                 // Spec §13: the envelope grows by new message types, so a
@@ -269,14 +364,7 @@ impl<P: Send + Sync> FramePump<P> {
         if !self.initialized {
             if !matches!(event, ClientEvent::Init { .. }) {
                 tracing::warn!(event = event.kind(), "first frame was not init; closing");
-                let _ = sink
-                    .emit(error_json(
-                        "init_required",
-                        "first message on a stream must be `init` (spec §6.1)",
-                        false,
-                    ))
-                    .await;
-                return self.close(SessionEnd::new("init_required"));
+                return self.refuse_uninitialized(sink).await;
             }
             self.initialized = true;
         }
@@ -422,6 +510,13 @@ mod tests {
     }
 
     #[test]
+    fn bytes_that_are_not_utf8_are_malformed() {
+        let frame = b"{\"type\":\"user_message\",\"text\":\"\xff\",\"client_msg_id\":\"c-1\"}";
+
+        assert!(matches!(decode(frame), Decoded::Malformed(_)));
+    }
+
+    #[test]
     fn decode_tells_unknown_types_from_malformed_frames() {
         let kinds = [
             r#"{"type":"frobnicate"}"#,
@@ -434,7 +529,7 @@ mod tests {
             r#"{"type":"context_update","context":{"route":"/"},"context_seq":"1"}"#,
             r#"{"type":"user_message","text":"hi","client_msg_id":"c-1"}"#,
         ]
-        .map(|frame| match decode(frame) {
+        .map(|frame| match decode(frame.as_bytes()) {
             Decoded::Event(_) => "event",
             Decoded::Unknown(_) => "unknown",
             Decoded::Malformed(_) => "malformed",

@@ -31,12 +31,14 @@ all three to prove it.
 ```
 
 - **`cleverhans`** (crates.io) — the facade: one dependency line, one
-  prelude; `ws` / `anthropic` / `ollama` / `openai` / `evals` / `test-util`
-  features. `openai` speaks the OpenAI-compatible Chat Completions API
+  prelude; `ws` / `http` / `anthropic` / `ollama` / `openai` / `evals` /
+  `test-util` features. `openai` speaks the OpenAI-compatible Chat Completions API
   (vLLM, SGLang, NIM, hosted compatible APIs).
 - **`cleverhans-ws-core` → `cleverhans-ws`** — a framework-neutral
-  JSON-frame session loop, and the axum adapter over it. `cleverhans-grpc`
-  is the gRPC binding (envelope-only proto).
+  JSON-frame session loop, and the axum adapter over it. `cleverhans-http`
+  is the HTTP + NDJSON binding over the same loop: one request per client
+  message, sessions in memory. `cleverhans-grpc` is the gRPC binding
+  (envelope-only proto).
 - **`cleverhans-ffi`** — shared by both language bindings: principals as
   JSON blobs, per-frame pumping, the `anthropic | ollama | openai |
   scripted | callback` provider factory, registry assembly from declarative documents,

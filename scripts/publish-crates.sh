@@ -18,6 +18,7 @@ CRATES=(
   cleverhans-core
   cleverhans-ws-core
   cleverhans-ws
+  cleverhans-http
   cleverhans-llm-anthropic
   cleverhans-llm-ollama
   cleverhans-llm-openai

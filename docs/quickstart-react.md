@@ -42,6 +42,32 @@ closes the socket with code `1008` and the error code as the reason;
 `session.getSnapshot().lastError` holds the error. Open a new session to
 continue.
 
+**Behind a proxy that forwards plain HTTP.** When the browser cannot open a
+WebSocket to your backend (a server-side proxy that forwards requests but
+not upgrades), or every request must carry a fresh token, use the HTTP
+transport with the backend's HTTP + NDJSON binding
+([Rust quickstart](quickstart-rust.md#behind-a-proxy-that-forwards-plain-http)):
+
+```tsx
+import { AgentSession, createHttpTransport } from "@cleverhans/react";
+
+const session = new AgentSession(
+  createHttpTransport({ baseUrl: "/api/assistant" }),
+  { context: { route: "/documents", selected_record_id: null, view_type: "list" } },
+);
+```
+
+It posts `init` to `/api/assistant/sessions`, then each message to
+`/api/assistant/sessions/{id}/events`, one at a time and in order, and hands
+each line of the streamed answer to the session as it arrives. Options:
+`fetch`, `headers` (an object, or a function called before every request,
+for a refreshed token), `credentials`, `onTransportError`. When the session
+cannot go on, the session gets an `error` with `recoverable: false`: the
+server's own, `session_ended` when the server answers `404` (the session
+expired, ended or was replaced), or `transport_error` for a network failure
+or another status. These two codes come from the transport, not the server.
+Open a new session to continue.
+
 **Keep context synced with navigation.** The agent targets whatever the
 context says the user is standing on, and navigating expires pending
 proposals:

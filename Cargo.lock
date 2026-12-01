@@ -318,6 +318,7 @@ dependencies = [
  "axum",
  "cleverhans-core",
  "cleverhans-evals",
+ "cleverhans-http",
  "cleverhans-llm-anthropic",
  "cleverhans-llm-ollama",
  "cleverhans-llm-openai",
@@ -431,6 +432,27 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+]
+
+[[package]]
+name = "cleverhans-http"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "cleverhans-conformance",
+ "cleverhans-core",
+ "cleverhans-ws",
+ "cleverhans-ws-core",
+ "futures-util",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
