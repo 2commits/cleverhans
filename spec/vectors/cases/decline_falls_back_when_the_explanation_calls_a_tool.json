@@ -1,0 +1,63 @@
+{
+  "name": "decline_falls_back_when_the_explanation_calls_a_tool",
+  "description": "The explanation of a failure the model cannot fix is offered no tools; when the model calls one anyway, the call is ignored and the fixed decline stands in (§7.1).",
+  "spec": [
+    "7.1"
+  ],
+  "layer": "agent",
+  "fixture": "co-buyer",
+  "llm": [
+    [
+      {
+        "tool_call": {
+          "name": "transaction.coBuyer.remove",
+          "arguments": {}
+        }
+      }
+    ],
+    [
+      {
+        "tool_call": {
+          "name": "transaction.coBuyer.remove",
+          "arguments": {}
+        }
+      }
+    ]
+  ],
+  "authz": {
+    "default": {
+      "deny": "co-buyer changes are restricted"
+    }
+  },
+  "steps": [
+    {
+      "send": {
+        "type": "init",
+        "spec_version": "0.1.0-draft",
+        "context": {
+          "route": "/transactions/tx_581",
+          "selected_record_id": "tx_581"
+        }
+      }
+    },
+    {
+      "expect": []
+    },
+    {
+      "send": {
+        "type": "user_message",
+        "text": "remove the co-buyer",
+        "client_msg_id": "c-1"
+      }
+    },
+    {
+      "expect": [
+        {
+          "type": "chat_message",
+          "done": true
+        }
+      ]
+    }
+  ],
+  "executions": []
+}
