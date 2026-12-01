@@ -183,7 +183,10 @@ pub struct ActionDef {
     pub block_type: String,
     /// Forces dry-run + explicit confirmation.
     pub mutates: bool,
-    /// Opaque permission key handed to the app's authz resolver.
+    /// The app's own permission key for this entry, opaque to the
+    /// framework. The authz resolver (spec §9.3) is handed the entry's
+    /// `id`, not this key: an app that decides by key looks it up from the
+    /// id in its registry.
     pub authz_key: String,
     /// Human-facing presentation for launchers/palettes (spec §4.3,
     /// non-normative). The agent never reads it; `description` above stays
@@ -235,7 +238,10 @@ pub struct ViewDef {
     /// read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ParamSpec>,
-    /// Opaque permission key handed to the app's authz resolver.
+    /// The app's own permission key for this entry, opaque to the
+    /// framework. The authz resolver (spec §9.3) is handed the entry's
+    /// `id`, not this key: an app that decides by key looks it up from the
+    /// id in its registry.
     pub authz_key: String,
 }
 

@@ -105,7 +105,7 @@
         },
         "authz_key": {
           "type": "string",
-          "description": "Opaque permission key handed to the app's authorization resolver (SPEC.md §9.3)."
+          "description": "The app's own permission key for the action, opaque to the framework. The authorization resolver (SPEC.md §9.3) is handed the action's `id`, not this key; an app that decides by key looks it up from the id."
         },
         "display": {
           "description": "Human-facing presentation for launchers and palettes (SPEC.md §4.3, non-normative). The agent never reads it. Absent (or null) means the action has no palette presence.",
@@ -181,7 +181,7 @@
         },
         "authz_key": {
           "type": "string",
-          "description": "Opaque permission key for the app's authorization resolver (SPEC.md §9.3), which is asked at every read."
+          "description": "The app's own permission key for the view, opaque to the framework. The authorization resolver (SPEC.md §9.3), asked at every read, is handed the view's `id`, not this key; an app that decides by key looks it up from the id."
         }
       }
     },
