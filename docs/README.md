@@ -35,3 +35,11 @@ JSON binding ([`spec/asyncapi.yaml`](../spec/asyncapi.yaml)), are in
 - [Releasing](releasing.md) — semver tags, prerelease dist-tags, the
   `scripts/set-version.sh` bump
 
+## Proposals
+
+Not decided and not built; each says its own status.
+
+- [Points that take the user's words](proposals/points-that-take-input.md) —
+  a suggestion request with the user's line, list and object types, a refusal
+  with a reason, model settings for one point
+
